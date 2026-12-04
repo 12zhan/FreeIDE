@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=@FREEIDE_APP_NAME@
+Exec=@target_name@
+Icon=@target_name@
+Categories=Utility;
+Terminal=false

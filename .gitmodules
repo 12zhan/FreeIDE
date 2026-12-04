@@ -1,0 +1,3 @@
+[submodule "third_party/Lib-CodeEditor"]
+	path = third_party/Lib-CodeEditor
+	url = https://github.com/HuxerUI/Lib-CodeEditor.git

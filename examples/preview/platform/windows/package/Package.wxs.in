@@ -1,0 +1,70 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="@FREEIDE_APP_NAME@" Manufacturer="com.xiaoa.freeide" Version="@HUXERUI_WINDOWS_PROJECT_VERSION@"
+           UpgradeCode="@HUXERUI_WINDOWS_MSI_UPGRADE_CODE@" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of @FREEIDE_APP_NAME@ is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="ApplicationIcon" SourceFile="!(bindpath.Project)\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ApplicationIcon" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="@FREEIDE_APP_NAME@" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="APPLICATIONPROGRAMMENU" Name="@FREEIDE_APP_NAME@" />
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="ApplicationFiles" Directory="INSTALLFOLDER">
+      <Files Include="!(bindpath.Application)\**" />
+    </ComponentGroup>
+    <Component Id="MarkdownFileAssociation" Directory="INSTALLFOLDER">
+      <RegistryValue Root="HKLM" Key="Software\Classes\com.xiaoa.freeide.Markdown"
+                     Type="string" Value="@FREEIDE_APP_NAME@ Markdown Document" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\com.xiaoa.freeide.Markdown\DefaultIcon"
+                     Type="string" Value="&quot;[INSTALLFOLDER]@target_name@.exe&quot;,0" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\com.xiaoa.freeide.Markdown\shell\open\command"
+                     Type="string" Value="&quot;[INSTALLFOLDER]@target_name@.exe&quot; &quot;%1&quot;" KeyPath="yes" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\.md\OpenWithProgids"
+                     Name="com.xiaoa.freeide.Markdown" Type="string" Value="" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\.markdown\OpenWithProgids"
+                     Name="com.xiaoa.freeide.Markdown" Type="string" Value="" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\Applications\@target_name@.exe"
+                     Name="FriendlyAppName" Type="string" Value="@FREEIDE_APP_NAME@" />
+      <RegistryValue Root="HKLM" Key="Software\RegisteredApplications" Name="@FREEIDE_APP_NAME@"
+                     Type="string" Value="Software\com.xiaoa.freeide\Capabilities" />
+      <RegistryValue Root="HKLM" Key="Software\com.xiaoa.freeide\Capabilities"
+                     Name="ApplicationName" Type="string" Value="@FREEIDE_APP_NAME@" />
+      <RegistryValue Root="HKLM" Key="Software\com.xiaoa.freeide\Capabilities"
+                     Name="ApplicationDescription" Type="string" Value="Edit Markdown documents in @FREEIDE_APP_NAME@." />
+      <RegistryValue Root="HKLM" Key="Software\com.xiaoa.freeide\Capabilities\FileAssociations"
+                     Name=".md" Type="string" Value="com.xiaoa.freeide.Markdown" />
+      <RegistryValue Root="HKLM" Key="Software\com.xiaoa.freeide\Capabilities\FileAssociations"
+                     Name=".markdown" Type="string" Value="com.xiaoa.freeide.Markdown" />
+    </Component>
+    <Component Id="ApplicationShortcut" Directory="APPLICATIONPROGRAMMENU">
+      <Shortcut Id="ApplicationStartMenuShortcut" Name="@FREEIDE_APP_NAME@"
+                Target="[INSTALLFOLDER]@target_name@.exe" WorkingDirectory="INSTALLFOLDER"
+                Icon="ApplicationIcon" />
+      <RemoveFolder Id="RemoveApplicationProgramMenu" On="uninstall" />
+      <RegistryValue Root="HKLM" Key="Software\com.xiaoa.freeide\Shortcuts" Name="installed"
+                     Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="ApplicationDesktopShortcut" Directory="DesktopFolder">
+      <Shortcut Id="ApplicationDesktopShortcutLink" Name="@FREEIDE_APP_NAME@"
+                Target="[INSTALLFOLDER]@target_name@.exe" WorkingDirectory="INSTALLFOLDER"
+                Icon="ApplicationIcon" />
+      <RegistryValue Root="HKLM" Key="Software\com.xiaoa.freeide\Shortcuts" Name="desktopShortcut"
+                     Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Application" Title="@FREEIDE_APP_NAME@" Level="1">
+      <ComponentGroupRef Id="ApplicationFiles" />
+      <ComponentRef Id="MarkdownFileAssociation" />
+      <ComponentRef Id="ApplicationShortcut" />
+    </Feature>
+    <Feature Id="DesktopShortcut" Title="Desktop shortcut" Level="2" AllowAbsent="yes">
+      <Level Value="1" Condition="CREATE_DESKTOP_SHORTCUT = 1" />
+      <ComponentRef Id="ApplicationDesktopShortcut" />
+    </Feature>
+  </Package>
+</Wix>

@@ -3619,6 +3619,18 @@ View RecentTreeRow(WorkbenchActions actions, Recent item, bool desktop, float ro
   });
 }
 
+// The vertical virtual layout needs a finite cross-axis extent for growing row children.
+class FileTreeContent final : public Layout<FileTreeContent> {
+public:
+  using Layout::Layout;
+
+  static LayoutResult Measure(LayoutContext& context, ViewNode& node, Constraints constraints) {
+    auto& tree = node.ChildAt(0);
+    const auto size = context.Measure(tree, constraints.TightWidth(constraints.min_width));
+    return LayoutResult{}.Place(tree, {}).SetSize(size);
+  }
+};
+
 [[huxerui::composable]]
 View FilesSidebar(WorkbenchActions actions, bool desktop, float row_height) {
   const auto& colors = UseTheme().colors;
@@ -3643,7 +3655,99 @@ View FilesSidebar(WorkbenchActions actions, bool desktop, float row_height) {
       actions.OpenLibraryDocument(entry->id);
     }
   };
-  return TreeView<SidebarItem>(std::move(roots),
+  const auto item_info = [workspace, selected_entry, library_selection, library](const SidebarItem& item) {
+    if (const auto* entry = std::get_if<LibraryEntry>(&item)) {
+      const auto& expanded = workspace->library_expanded.Get();
+      return TreeItemInfo{.label = entry->name, .expandable = entry->folder,
+                          .expanded = std::ranges::find(expanded, entry->id) != expanded.end(),
+                          .selected = entry->folder ? std::nullopt : std::optional(entry->id == library_selection)};
+    }
+    if (const auto* node = std::get_if<Entry>(&item)) {
+      const auto& entry = *node;
+      return TreeItemInfo{.label = entry->name, .expandable = entry->directory.has_value(),
+                          .expanded = entry->expanded.Get(),
+                          .selected = entry->file ? std::optional(entry == selected_entry) : std::nullopt};
+    }
+    if (const auto* recent = std::get_if<Recent>(&item)) {
+      return TreeItemInfo{.label = (*recent)->Name(library.get()), .selected = false};
+    }
+    const auto section = std::get<SidebarSection>(item);
+    const auto label = SidebarSectionLabel(section);
+    switch (section) {
+    case SidebarSection::Workspace:
+      return TreeItemInfo{.label = label, .expandable = true, .expanded = workspace->files_open.Get()};
+    case SidebarSection::External:
+      return TreeItemInfo{.label = label, .expandable = true, .expanded = workspace->external_open.Get()};
+    case SidebarSection::Recent:
+      return TreeItemInfo{.label = label, .expandable = true, .expanded = workspace->recents_open.Get()};
+    default:
+      return TreeItemInfo{.label = label, .enabled = false};
+    }
+  };
+  const auto children = [actions, workspace, library](const SidebarItem& item) -> std::vector<SidebarItem> {
+    if (const auto* parent = std::get_if<LibraryEntry>(&item)) {
+      return LibraryChildren(library, parent->id);
+    }
+    if (const auto* node = std::get_if<Entry>(&item)) {
+      const auto& children = (*node)->children.Get();
+      return {children.begin(), children.end()};
+    }
+    if (const auto* section = std::get_if<SidebarSection>(&item)) {
+      switch (*section) {
+      case SidebarSection::Workspace: {
+        auto children = LibraryChildren(library, {});
+        return children.empty() ? std::vector<SidebarItem>{SidebarSection::EmptyWorkspace} : std::move(children);
+      }
+      case SidebarSection::External: {
+        std::vector<SidebarItem> children;
+        for (const auto& folder : workspace->folders.Get()) {
+          if (folder->mounted.Get()) {
+            children.emplace_back(folder);
+          }
+        }
+        return children;
+      }
+      case SidebarSection::Recent: {
+        const auto& recent = actions.folio->recent.Get();
+        return recent.empty() ? std::vector<SidebarItem>{SidebarSection::NoRecent}
+                              : std::vector<SidebarItem>{recent.begin(), recent.end()};
+      }
+      default:
+        break;
+      }
+    }
+    return {};
+  };
+  const auto tree_style = UseEnvironment<TreeViewStyle>();
+  const auto& theme = UseTheme();
+  // TreeView virtualizes vertically. Set a common content width from the expanded branches
+  // so the horizontal range stays stable as rows enter and leave the vertical viewport.
+  const auto horizontal = UseScrollController();
+  auto& measurer = UseTextMeasurer();
+  const TextStyle label_style{Font::FromFamily(theme.typography.family, theme.typography.label_large), colors.on_surface};
+  const TextLayoutOptions text_options{
+      .shaping = {.locale = std::string(UseEnvironment<Locale>().LanguageTag())}, .wrap = TextWrap::NoWrap};
+  const auto resources = UseService<Resources>();
+  const float tree_gutter = 2.0F * tree_style.item_padding + std::max(24.0F, tree_style.indicator_size + 8.0F);
+  const float row_controls = control_icon_size + 7.0F + 8.0F;
+  float content_width = 0.0F;
+  const auto measure_rows = [&](auto&& self, const std::vector<SidebarItem>& items, std::size_t depth) -> void {
+    for (const auto& item : items) {
+      const auto info = item_info(item);
+      const auto name = resources->GetString(info.label);
+      const float label_width = measurer.MeasureText(name, label_style,
+          std::numeric_limits<float>::infinity(), text_options).size.width;
+      const bool workspace_root = library && std::get_if<SidebarSection>(&item) &&
+          std::get<SidebarSection>(item) == SidebarSection::Workspace;
+      const bool has_action = workspace_root || (!desktop && !std::holds_alternative<SidebarSection>(item));
+      content_width = std::max(content_width, tree_gutter + static_cast<float>(depth) * tree_style.indentation +
+          row_controls + label_width + (has_action ? row_height : 0.0F));
+      if (info.expanded) self(self, children(item), depth + 1);
+    }
+  };
+  measure_rows(measure_rows, roots, 0);
+
+  auto tree = TreeView<SidebarItem>(std::move(roots),
       [actions, colors, desktop, row_height, selected_entry, library_selection, workspace_name, library](const SidebarItem& item) -> View {
         if (const auto* entry = std::get_if<LibraryEntry>(&item)) {
           return LibraryTreeRow(actions, *entry, desktop, row_height, !entry->folder && entry->id == library_selection)
@@ -3671,68 +3775,7 @@ View FilesSidebar(WorkbenchActions actions, bool desktop, float row_height) {
         return Text(SidebarSectionLabel(section), TextRole::Label)
             .With(FontSize(heading ? 11.0F : 12.0F), Foreground(colors.on_surface_variant))
             .Key("sidebar-section-" + std::to_string(static_cast<int>(section)));
-      }, [workspace, selected_entry, library_selection, library](const SidebarItem& item) {
-        if (const auto* entry = std::get_if<LibraryEntry>(&item)) {
-          const auto& expanded = workspace->library_expanded.Get();
-          return TreeItemInfo{.label = entry->name, .expandable = entry->folder,
-                              .expanded = std::ranges::find(expanded, entry->id) != expanded.end(),
-                              .selected = entry->folder ? std::nullopt : std::optional(entry->id == library_selection)};
-        }
-        if (const auto* node = std::get_if<Entry>(&item)) {
-          const auto& entry = *node;
-          return TreeItemInfo{.label = entry->name, .expandable = entry->directory.has_value(),
-                              .expanded = entry->expanded.Get(),
-                              .selected = entry->file ? std::optional(entry == selected_entry) : std::nullopt};
-        }
-        if (const auto* recent = std::get_if<Recent>(&item)) {
-          return TreeItemInfo{.label = (*recent)->Name(library.get()), .selected = false};
-        }
-        const auto section = std::get<SidebarSection>(item);
-        const auto label = SidebarSectionLabel(section);
-        switch (section) {
-        case SidebarSection::Workspace:
-          return TreeItemInfo{.label = label, .expandable = true, .expanded = workspace->files_open.Get()};
-        case SidebarSection::External:
-          return TreeItemInfo{.label = label, .expandable = true, .expanded = workspace->external_open.Get()};
-        case SidebarSection::Recent:
-          return TreeItemInfo{.label = label, .expandable = true, .expanded = workspace->recents_open.Get()};
-        default:
-          return TreeItemInfo{.label = label, .enabled = false};
-        }
-      }).Children([actions, workspace, library](const SidebarItem& item) -> std::vector<SidebarItem> {
-        if (const auto* parent = std::get_if<LibraryEntry>(&item)) {
-          return LibraryChildren(library, parent->id);
-        }
-        if (const auto* node = std::get_if<Entry>(&item)) {
-          const auto& children = (*node)->children.Get();
-          return {children.begin(), children.end()};
-        }
-        if (const auto* section = std::get_if<SidebarSection>(&item)) {
-          switch (*section) {
-          case SidebarSection::Workspace: {
-            auto children = LibraryChildren(library, {});
-            return children.empty() ? std::vector<SidebarItem>{SidebarSection::EmptyWorkspace} : std::move(children);
-          }
-          case SidebarSection::External: {
-            std::vector<SidebarItem> children;
-            for (const auto& folder : workspace->folders.Get()) {
-              if (folder->mounted.Get()) {
-                children.emplace_back(folder);
-              }
-            }
-            return children;
-          }
-          case SidebarSection::Recent: {
-            const auto& recent = actions.folio->recent.Get();
-            return recent.empty() ? std::vector<SidebarItem>{SidebarSection::NoRecent}
-                                  : std::vector<SidebarItem>{recent.begin(), recent.end()};
-          }
-          default:
-            break;
-          }
-        }
-        return {};
-      }).OnExpandedChanged([actions, workspace](const SidebarItem& item, bool expanded) {
+      }, item_info).Children(children).OnExpandedChanged([actions, workspace](const SidebarItem& item, bool expanded) {
         if (const auto* entry = std::get_if<LibraryEntry>(&item)) {
           actions.SetLibraryExpanded(entry->id, expanded);
         } else if (const auto* entry = std::get_if<Entry>(&item)) {
@@ -3754,8 +3797,16 @@ View FilesSidebar(WorkbenchActions actions, bool desktop, float row_height) {
           open(item);
         }
       }).OnActivated(open)
-      .DisclosureIcon(app::images::chevron_right).ItemExtent(row_height).Label(l10n::files)
-      .With(Grow(), ScrollBar());
+      .Style(tree_style).DisclosureIcon(app::images::chevron_right).ItemExtent(row_height).Label(l10n::files)
+      .With(ScrollBar());
+  auto content = FileTreeContent{std::move(tree)}.With(Frame{.min_width = content_width});
+  auto viewport = ScrollView(std::move(content)).ScrollAxis(Axis::Horizontal).FillViewport().Controller(horizontal)
+      .With(Grow(), ScrollBar()).Key("file-tree-viewport")
+      .On<ViewEvents::ScrollInput>([horizontal](const ScrollInputEvent& event) {
+        return event.modifiers.shift && event.delta_x == 0.0F && event.delta_y != 0.0F &&
+            horizontal.MaxOffset() > 0.0F && horizontal.ScrollBy(event.delta_y);
+      });
+  return viewport;
 }
 
 struct OutlineHeading : DocumentHeading {
@@ -4504,7 +4555,11 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
               }
             }))
       : DrawerLayout(content);
-  return std::move(layout).With(SafeAreaPadding(), Background(theme.colors.background));
+  auto drawer_style = UseEnvironment<DrawerStyle>();
+  // Keep the drawer's edge gesture clear of file actions and horizontal scrolling.
+  drawer_style.edge_drag_width = 8.0F;
+  return ProvideEnvironment(drawer_style,
+      std::move(layout).With(SafeAreaPadding(), Background(theme.colors.background)));
 }
 
 } // namespace folio

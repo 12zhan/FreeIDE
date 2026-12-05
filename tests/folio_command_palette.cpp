@@ -312,6 +312,22 @@ void WorkspaceRestoreFlow(const File& directory, const char* package_path) {
   }
 }
 
+void TapFileTreeAction(UiTest& ui, const UiSemanticQuery& action) {
+  const auto viewport = ui.Find(UiSelector::Key("file-tree-viewport")).One().visible_bounds;
+  const auto actions = action.All();
+  Check(!actions.empty(), "The file tree action exists");
+  const auto original = actions.front().bounds;
+  const auto overflow = original.x + original.width - (viewport.x + viewport.width);
+  if (overflow > 0.0F) {
+    ui.SendScroll({.position = {viewport.x + viewport.width / 2.0F, original.y + original.height / 2.0F},
+                   .delta_x = overflow});
+    ui.Pump(300ms);
+  }
+  const auto visible = action.All().front().bounds.Intersection(viewport);
+  Check(!visible.IsEmpty(), "The action can be reached in the file tree viewport");
+  ui.TapAt({visible.x + visible.width / 2.0F, visible.y + visible.height / 2.0F});
+}
+
 void LibraryStorageFlow(const File& directory, const char* package_path) {
   using namespace folio;
   const auto attachments = directory.Child("source").Child("attachments");
@@ -380,8 +396,7 @@ void LibraryStorageFlow(const File& directory, const char* package_path) {
             ui.FindSemantics(UiSemanticSelector::Label("Archive")).Exists() &&
             ui.FindSemantics(UiSemanticSelector::Label("Planning")).Exists(),
         "The workspace root directly contains the previously saved folders and documents");
-  const auto rename = ui.FindSemantics(UiSemanticSelector::Label("Actions for Planning")).One().bounds;
-  ui.TapAt({rename.x + rename.width / 2.0F, rename.y + rename.height / 2.0F});
+  TapFileTreeAction(ui, ui.FindSemantics(UiSemanticSelector::Label("Actions for Planning")));
   ui.Find(UiSelector::Text("Rename…")).Tap();
   const auto name_field = ui.Find(UiSelector::Key("library-entry-name"));
   const auto name_semantics = ui.FindSemantics(UiSemanticSelector::Identifier("library-entry-name"));
@@ -417,7 +432,9 @@ void LibraryStorageFlow(const File& directory, const char* package_path) {
     return entry.at("id") == "library-doc" && entry.at("parent") == "archive" && entry.at("name") == "Product plan计划";
   }), "Enter persists the committed name on the same document in the same folder");
   const auto bounds = ui.FindSemantics(UiSemanticSelector::Label("Archive")).One().bounds;
-  const Point touch{bounds.x + bounds.width / 2.0F, bounds.y + bounds.height / 2.0F};
+  const auto viewport = ui.Find(UiSelector::Key("file-tree-viewport")).One().visible_bounds;
+  const auto visible = bounds.Intersection(viewport);
+  const Point touch{visible.x + visible.width / 2.0F, visible.y + visible.height / 2.0F};
   ui.SendPointer({.type = PointerEventType::Down, .pointer_id = 7, .position = touch,
                   .device_kind = PointerDeviceKind::Touch, .changed_button = PointerButton::Primary,
                   .pressed_buttons = PointerButton::Primary});
@@ -626,14 +643,14 @@ void ExternalHistoryFlow(const File& directory, const char* package_path) {
     }
     tap(ui, by_label("Project").One());
     WaitForFixture(ui, [&] { return locations.Exists() && by_label("Project").Count() == 2; });
-    tap(ui, by_label("Actions for Project").All().front());
+    TapFileTreeAction(ui, by_label("Actions for Project"));
     ui.Find(UiSelector::Text("New folder…")).Tap();
     const auto external_name = ui.Find(UiSelector::Key("name"));
     external_name.Tap();
     external_name.ReplaceText("Created with Enter");
     ui.PressKey(Key::Enter);
     WaitForFixture(ui, [&] { return !external_name.Exists() && project.Child("Created with Enter").IsDirectory(); });
-    tap(ui, by_label("Actions for Project").All().front());
+    TapFileTreeAction(ui, by_label("Actions for Project"));
     ui.Find(UiSelector::Text("New file…")).Tap();
     external_name.Tap();
     external_name.ReplaceText("Created.cpp");
@@ -646,7 +663,7 @@ void ExternalHistoryFlow(const File& directory, const char* package_path) {
     ui.Pump(400ms);
     tap(ui, ui.FindSemantics(UiSemanticSelector::Identifier("show-sidebar")).One());
     ui.Pump(400ms);
-    tap(ui, by_label("Actions for Project").All().front());
+    TapFileTreeAction(ui, by_label("Actions for Project"));
     ui.Find(UiSelector::Text("Remove from external locations")).Tap();
     WaitForFixtureWithMessage(ui, [&] { return !locations.Exists(); }, "Unmounting hides external locations");
     Check(by_label("Project").Count() == 1, "Unmounting the folder preserves its recent entry");
@@ -690,6 +707,73 @@ void OpenRichDraft(UiTest& ui) {
   ui.Find(UiSelector::Key("file-menu")).Tap();
   ui.Find(UiSelector::Text("New rich document")).Tap();
   ui.Pump();
+}
+
+void FileTreeHorizontalScroll(const File& directory, const char* package_path) {
+  using namespace folio;
+  const std::string filename = "a-long-file-name-at-the-end-of-the-expanded-directory-tree.cpp";
+  bool written = false;
+  const Application setup([] { return View{}; }, {.application_hooks = {[&](ApplicationContext&) {
+    auto library = std::make_shared<DocumentLibrary>(directory.Child("library"));
+    UseApplicationTaskScope().Launch([&, library]() -> Task<void> {
+      std::vector<std::string> expanded;
+      std::string parent;
+      for (int depth = 0; depth < 12; ++depth) {
+        const auto id = "level-" + std::to_string(depth);
+        Check((co_await library->Put({id, id, parent, true})) == LibraryWriteResult::Saved,
+              "Save a deeply nested folder");
+        expanded.push_back(id);
+        parent = id;
+      }
+      Check((co_await library->Put({"nested-source", filename, parent, false})) == LibraryWriteResult::Saved,
+            "Save the deep file entry");
+      WorkspaceStore store(directory);
+      store.Set({.active_window = "deep-tree", .windows = {{.id = "deep-tree", .library_expanded = expanded}}});
+      written = true;
+    });
+  }}});
+  {
+    UiTest ui(setup);
+    WaitForFixtureWithMessage(ui, [&] { return written; }, "The deep tree fixture is saved");
+  }
+  const Application app(App, {.show_debug_overlay = false,
+      .application_hooks = {[&](ApplicationContext& context) { InstallFolioWithWorkspace(context, {}, directory); }},
+      .window_hooks = {InstallWorkbench}});
+  const auto tree_key = UiSelector::Key("file-tree-viewport");
+  for (const auto size : {Size{360, 940}, Size{880, 820}}) {
+    UiTest ui(app, {.viewport = size, .resource_provider = std::make_shared<PackageResources>(package_path)});
+    const auto viewport = ui.Find(tree_key);
+    const auto sidebar = ui.FindSemantics(UiSemanticSelector::Identifier("show-sidebar"));
+    if (sidebar.Exists()) {
+      sidebar.PerformSemanticAction({SemanticActionKind::Activate, {}});
+    }
+    ui.Pump(400ms);
+    const auto bounds = viewport.One().visible_bounds;
+    const auto leaf = viewport.Find(UiSelector::Key("library-nested-source"));
+    const auto before = leaf.One().bounds;
+    const auto right = bounds.x + bounds.width;
+    Check(before.x + before.width > right, "The deep row extends horizontally beyond the sidebar");
+    const Point position{bounds.x + bounds.width / 2.0F, bounds.y + bounds.height / 2.0F};
+    const auto moved = ui.SendScroll({.position = position, .delta_y = 1000.0F, .modifiers = {.shift = true}});
+    ui.Pump(400ms);
+    const auto revealed = leaf.One();
+    Check(revealed.bounds.x < before.x && moved.y > 0.0F &&
+              !revealed.bounds.Intersection(bounds).IsEmpty(),
+          ("Horizontal scrolling reveals the deep file row. Viewport " + std::to_string(bounds.x) + "," +
+           std::to_string(bounds.y) + " " + std::to_string(bounds.width) + "x" + std::to_string(bounds.height) +
+           ", row " + std::to_string(revealed.bounds.x) + "," + std::to_string(revealed.bounds.y) + " " +
+           std::to_string(revealed.bounds.width) + "x" + std::to_string(revealed.bounds.height) +
+           ", wheel " + std::to_string(moved.y)).c_str());
+    Check(revealed.bounds.x + revealed.bounds.width <= right + 1.0F, "The end of the deep row scrolls into view");
+    const auto action = ui.FindSemantics(UiSemanticSelector::Label("Actions for " + filename));
+    if (action.Exists()) {
+      const auto button = action.One().bounds;
+      const Point center{button.x + button.width / 2.0F, button.y + button.height / 2.0F};
+      Check(bounds.Contains(center), "The deep file's action button scrolls into the sidebar");
+      ui.TapAt(center);
+      Check(ui.Find(UiSelector::Text("Rename…")).Exists(), "The horizontal viewport forwards taps to scrolled rows");
+    }
+  }
 }
 
 void SourceEditorFlow(const char* package_path) {
@@ -1506,6 +1590,7 @@ int main(int argc, char** argv) {
     LibraryStorageFlow(directory.Child("library-flow"), argv[1]);
     LibraryDeleteFlow(directory.Child("library-delete"), argv[1]);
     ExternalHistoryFlow(directory.Child("external-history"), argv[1]);
+    FileTreeHorizontalScroll(directory.Child("deep-tree"), argv[1]);
     SourceEditorFlow(argv[1]);
     CompactCodeTools(argv[1]);
     FindReplaceFlow(argv[1], {360, 640});

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <map>
+#include <ranges>
 
 using namespace huxerui;
 
@@ -29,6 +30,16 @@ View PackageSurface(View content, const ThemeSpec& theme) {
                               CornerRadius(theme.shapes.medium));
 }
 
+View PluginExtensions(const std::vector<std::string>& extensions) {
+  std::map<std::string, unsigned> counts;
+  for (const auto& extension : extensions) ++counts[extension];
+  Views points;
+  for (const auto& [point, count] : counts) {
+    points.Add(Text(count > 1 ? point + " × " + std::to_string(count) : point));
+  }
+  return Column{std::move(points)}.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
 StringResource PhaseLabel(PluginInstallPhase phase) {
   switch (phase) {
     case PluginInstallPhase::Extracting: return l10n::plugins_extracting;
@@ -48,19 +59,13 @@ View PluginInstallConfirmation(DialogContext context, PluginPackagePreview packa
   const auto& theme = UseTheme();
   const auto safe_action = UseViewHandle();
   Lifecycle([safe_action] { safe_action.RequestFocus(); });
-  std::map<std::string, unsigned> extension_counts;
-  for (const auto& extension : package.extensions) ++extension_counts[extension];
-  Views extensions;
-  for (const auto& [extension, count] : extension_counts) {
-    extensions.Add(Text(count > 1 ? extension + " × " + std::to_string(count) : extension));
-  }
   auto details = PackageSurface(Column{
       PackageField(l10n::plugins_package_file, PluginIdentity(package.filename, theme), theme),
       PackageField(l10n::plugins_package_id, PluginIdentity(package.id, theme), theme),
       PackageField(l10n::plugins_package_version, PluginIdentity(package.version, theme), theme),
       PackageField(l10n::plugins_package_platform, PluginIdentity(package.target, theme), theme),
       PackageField(l10n::plugins_package_extensions,
-                   Column{std::move(extensions)}.With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch)), theme),
+                   PluginExtensions(package.extensions), theme),
   }.With(Spacing(9.0F), CrossAlign(CrossAxisAlignment::Stretch)), theme);
   return ScrollableDialogPanel(
       Text(l10n::plugins_confirm_title, TextRole::Title),
@@ -123,21 +128,111 @@ View PluginInstallCard(const PluginInstallStatus& status) {
   }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)), theme).Key("plugin-install-status");
 }
 
+namespace {
+
+bool MatchesPlugin(const InstalledPluginEntry& entry, const std::string& query) {
+  return query.empty() || entry.id.find(query) != std::string::npos ||
+      entry.version.find(query) != std::string::npos ||
+      std::ranges::any_of(entry.extensions, [&](const auto& point) { return point.find(query) != std::string::npos; });
+}
+
+StringVariant PluginSubtitle(const InstalledPluginEntry& entry, const Resources& resources) {
+  return StringVariant::Format(l10n::plugins_list_subtitle, entry.version,
+      resources.GetString(entry.enabled ? l10n::plugins_state_enabled : l10n::plugins_state_disabled));
+}
+
+View PluginListItem(const InstalledPluginEntry& entry, bool selected, const ThemeSpec& theme, const Resources& resources,
+                    std::function<void()> select) {
+  const auto& colors = theme.colors;
+  const auto foreground = selected ? colors.on_primary_container : colors.on_surface;
+  return Row{
+      Image(app::images::code_block).Tint(foreground)
+          .With(Frame{.width = 20.0F, .height = 20.0F}, Semantics{.hidden = true}),
+      Column{EllipsizedLabel(entry.id, foreground),
+             Text(PluginSubtitle(entry, resources), TextRole::Label)
+                 .LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Foreground(foreground))}
+          .With(Grow(), Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+  }.With(Frame{.min_height = 48.0F}, Padding(EdgeInsets::Symmetric(9.0F, 6.0F)), Spacing(8.0F),
+         CrossAlign(CrossAxisAlignment::Center), CornerRadius(theme.shapes.small),
+         Background(selected ? colors.primary_container : Color::Transparent()), Focusable{},
+         PointerCursor(PointerCursorKind::Hand), theme.interactions.indication, Tooltip(entry.id),
+         Semantics{.role = SemanticRole::Button, .label = entry.id, .identifier = "plugin-item-" + entry.id,
+                   .selected = selected, .descendants = SemanticDescendantPolicy::Exclude})
+      .OnClick(std::move(select)).Key(entry.id);
+}
+
+View PluginDetails(const InstalledPluginEntry& entry, bool busy, const ThemeSpec& theme, const Resources& resources) {
+  return Column{
+      Text(entry.id, TextRole::Title).LineLimit(2).Overflow(TextOverflow::Ellipsis),
+      Text(PluginSubtitle(entry, resources))
+          .With(Foreground(theme.colors.on_surface_variant)),
+      Flow{Button(entry.enabled ? l10n::plugins_disable : l10n::plugins_enable)
+               .OnClick(entry.toggle).With(DialogActionFrame(), Enabled(!busy)),
+           Button(l10n::plugins_remove).OnClick(entry.remove)
+               .With(DialogActionFrame(), Foreground(theme.colors.error), Enabled(!busy))}.With(Spacing(8.0F)),
+      Divider(),
+      PackageField(l10n::plugins_package_extensions,
+          PluginExtensions(entry.extensions), theme),
+  }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)).Key("plugin-details");
+}
+
+} // namespace
+
 [[huxerui::composable]]
-View InstalledPluginRow(std::string id, std::string version, bool enabled, View toggle, View remove) {
+View PluginManagerPage(std::vector<InstalledPluginEntry> entries, View status, View import_action, bool busy) {
   const auto& theme = UseTheme();
-  auto identity = Column{
-      PluginIdentity(std::move(id), theme),
-      Flow{Text(std::move(version), TextRole::Label),
-          Text(enabled ? l10n::plugins_state_enabled : l10n::plugins_state_disabled, TextRole::Label)}
-          .With(Spacing(8.0F), Foreground(theme.colors.on_surface_variant)),
-  }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch));
-  return PackageSurface(Column{
-      std::move(identity),
-      Flow{View(toggle).With(DialogActionFrame()),
-          View(remove).With(DialogActionFrame(), Foreground(theme.colors.error))}
-          .With(Spacing(6.0F), MainAlign(MainAxisAlignment::End)),
-  }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)), theme);
+  const auto resources = UseService<Resources>();
+  const auto query = UseState(TextEditingValue{});
+  const auto selected_id = UseState(std::string{});
+  const auto show_details = UseState(false);
+  const bool wide = UseViewportClass() == ViewportClass::Expanded;
+  auto search = query->text;
+  std::ranges::transform(search, search.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c; });
+  auto matches = entries | std::views::filter([&](const auto& entry) { return MatchesPlugin(entry, search); });
+  const auto selection = std::ranges::find(matches, selected_id.Get(), &InstalledPluginEntry::id);
+  const auto active = selection == matches.end() && wide ? matches.begin() : selection;
+  const auto* selected = active == matches.end() ? nullptr : &*active;
+  const bool detail_visible = selected && (wide || show_details.Get());
+  Views rows;
+  for (const auto& entry : matches) {
+    rows.Add(PluginListItem(entry, selected == &entry, theme, *resources, [selected_id, show_details, id = entry.id] {
+      selected_id = id;
+      show_details = true;
+    }));
+  }
+  if (matches.empty()) {
+    rows.Add(Text(entries.empty() ? l10n::plugins_empty : l10n::no_matches)
+        .With(Padding(8.0F), Foreground(theme.colors.on_surface_variant)));
+  }
+  const auto scroll_area = [](View content) {
+    return ScrollView(std::move(content)).With(Grow(), ScrollBar());
+  };
+  auto list = Column{
+      TextField(query).Placeholder(l10n::plugins_search).Variant(TextFieldVariant::Outlined)
+          .OnChanged([query](const TextEditingValue& value) { query = value; }).Key("plugin-search"),
+      scroll_area(Column{wide ? View{} : status, Column{std::move(rows)}.With(Spacing(3.0F),
+          CrossAlign(CrossAxisAlignment::Stretch))}.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))),
+  }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)).Key("plugin-list");
+  auto details = Column{
+      !wide && detail_visible ? View(Button(l10n::plugins_back_to_list)
+          .OnClick([show_details] { show_details = false; }).With(DialogActionFrame()).Key("plugin-back")) : View{},
+      scroll_area(Column{status, detail_visible ? PluginDetails(*selected, busy, theme, *resources) : View{}}
+          .With(Spacing(12.0F), Padding(EdgeInsets{.right = 6.0F}), CrossAlign(CrossAxisAlignment::Stretch))),
+  }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
+  View browser;
+  if (wide) {
+    browser = Row{std::move(list).With(Frame{.width = 208.0F}),
+                  Row{}.With(Frame{.width = 1.0F}, Background(theme.colors.outline)),
+                  std::move(details).With(Grow())}.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch));
+  } else {
+    browser = detail_visible ? View(std::move(details)) : View(std::move(list));
+  }
+  return Column{
+      Flow{Text(l10n::plugins_installed_tab, TextRole::Label), import_action}
+          .With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
+      Divider(),
+      std::move(browser).With(Grow()),
+  }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
 } // namespace folio

@@ -2458,54 +2458,52 @@ View PluginsPage(DialogContext context, WorkbenchActions actions) {
   using Work = FilePlugins::PackageWork;
   const auto work = plugins ? plugins->package_work.Get() : Work::Idle;
   const bool busy = work != Work::Idle;
-  Views rows;
+  Views notices;
   const auto& installation = actions.folio->plugin_install_status.Get();
-  if (!installation.filename.empty()) rows.Add(PluginInstallCard(installation).Key(installation.filename));
+  if (!installation.filename.empty()) notices.Add(PluginInstallCard(installation).Key(installation.filename));
   if (busy && work != Work::Installing) {
-    rows.Add(Text(work == Work::Inspecting ? l10n::plugins_inspecting : l10n::working));
-    rows.Add(ProgressBar());
+    notices.Add(Text(work == Work::Inspecting ? l10n::plugins_inspecting : l10n::working));
+    notices.Add(ProgressBar());
   }
+  std::vector<InstalledPluginEntry> entries;
   if (ready) {
-    const auto& entries = plugins->Catalog();
-    if (entries.empty()) rows.Add(Text(l10n::plugins_empty));
-    for (const auto& entry : entries) {
+    for (const auto& entry : plugins->Catalog()) {
       const auto id = entry.package.id;
       const auto digest = entry.package.digest;
-      rows.Add(InstalledPluginRow(id, entry.package.version, entry.enabled,
-        Button(entry.enabled ? l10n::plugins_disable : l10n::plugins_enable)
-            .OnClick([tasks, plugins, message, id, enabled = entry.enabled] {
-              if (plugins->package_work.Get() != Work::Idle) return;
-              plugins->package_work = Work::Changing;
-              message = std::string{};
-              tasks.Launch([plugins, message, id, enabled]() -> Task<void> {
-                try {
-                  co_await plugins->SetEnabled(id, !enabled);
-                } catch (const std::exception& error) {
-                  message = error.what();
-                }
-                plugins->package_work = Work::Idle;
-              });
-            }).With(Enabled(!busy)),
-        Button(l10n::plugins_remove).OnClick([context, actions, plugins, id, digest] {
-          if (!context.Dismiss()) return;
-          actions.tasks.Post([actions, plugins, id, digest] {
-            actions.ConfirmRemovePlugin(plugins, id, digest);
-          });
-        }).With(Enabled(!busy))).Key(id));
+      InstalledPluginEntry item{.id = id, .version = entry.package.version, .enabled = entry.enabled};
+      for (const auto& extension : entry.package.extensions) item.extensions.push_back(extension.Point());
+      item.toggle = [tasks, plugins, message, id, enabled = entry.enabled] {
+        if (plugins->package_work.Get() != Work::Idle) return;
+        plugins->package_work = Work::Changing;
+        message = std::string{};
+        tasks.Launch([plugins, message, id, enabled]() -> Task<void> {
+          try {
+            co_await plugins->SetEnabled(id, !enabled);
+          } catch (const std::exception& error) {
+            message = error.what();
+          }
+          plugins->package_work = Work::Idle;
+        });
+      };
+      item.remove = [context, actions, plugins, id, digest] {
+        if (!context.Dismiss()) return;
+        actions.tasks.Post([actions, plugins, id, digest] {
+          actions.ConfirmRemovePlugin(plugins, id, digest);
+        });
+      };
+      entries.push_back(std::move(item));
     }
   }
   const auto error = message->empty() ? (plugins ? (ready ? plugins->startup_error : std::string{})
                                                : actions.folio->file_plugins_error) : message.Get();
-  if (!error.empty()) rows.Add(Text(error).With(Foreground(theme.colors.error)));
-  else if (!ready) rows.Add(Text(plugins ? l10n::working : l10n::plugins_unavailable));
-  return Column {
-    Flow{
-        Button(l10n::plugins_install).OnClick([context, actions] {
-          if (context.Dismiss()) actions.tasks.Post([actions] { actions.PickPlugin(); });
-        }).With(Enabled(ready && !busy && actions.picker->CanOpenFiles()))}
-        .With(MainAlign(MainAxisAlignment::End)),
-    Column{std::move(rows)}.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-  }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
+  if (!error.empty()) notices.Add(Text(error).With(Foreground(theme.colors.error)));
+  else if (!ready) notices.Add(Text(plugins ? l10n::working : l10n::plugins_unavailable));
+  auto import_action = Button(l10n::plugins_install).OnClick([context, actions] {
+    if (context.Dismiss()) actions.tasks.Post([actions] { actions.PickPlugin(); });
+  }).With(Enabled(ready && !busy && actions.picker->CanOpenFiles()));
+  View status = notices.Size() ? View(Column{std::move(notices)}.With(Spacing(8.0F),
+      CrossAlign(CrossAxisAlignment::Stretch))) : View{};
+  return PluginManagerPage(std::move(entries), std::move(status), std::move(import_action), busy);
 }
 
 void WorkbenchActions::ShowPlugins() const {
@@ -2689,7 +2687,7 @@ void WorkbenchActions::ShowSettings(std::string page) const {
   std::vector<NavigationPage> extra;
 #ifdef FREEIDE_HAS_PLUGINKIT
   extra.push_back({"plugins-options", l10n::plugins_title, {l10n::plugins_install, "Material Icon Theme", "PluginKit"},
-      [actions = *this](DialogContext context) { return PluginsPage(context, actions); }});
+      [actions = *this](DialogContext context) { return PluginsPage(context, actions); }, true});
 #endif
   dialog.Show(SettingsDialog, std::move(extra), std::move(page));
 }

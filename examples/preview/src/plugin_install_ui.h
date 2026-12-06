@@ -30,7 +30,16 @@ struct PluginInstallStatus {
 huxerui::View PluginInstallConfirmation(huxerui::DialogContext context, PluginPackagePreview package,
                                         std::function<void()> cancel, std::function<void()> install);
 huxerui::View PluginInstallCard(const PluginInstallStatus& status);
-huxerui::View InstalledPluginRow(std::string id, std::string version, bool enabled,
-                                huxerui::View toggle, huxerui::View remove);
+struct InstalledPluginEntry {
+  std::string id;
+  std::string version;
+  bool enabled = false;
+  std::vector<std::string> extensions;
+  std::function<void()> toggle;
+  std::function<void()> remove;
+};
+
+huxerui::View PluginManagerPage(std::vector<InstalledPluginEntry> entries, huxerui::View status,
+                               huxerui::View import_action, bool busy);
 
 } // namespace folio

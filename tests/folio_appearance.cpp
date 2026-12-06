@@ -485,6 +485,52 @@ void DialogActionLayout() {
         "A narrow footer wraps only between the secondary and the cancel/primary pair");
 }
 
+void PluginBrowserLayout(const std::shared_ptr<PlatformResources>& resources) {
+  bool toggled = false;
+  struct Actions { bool* toggled; };
+  const Application app([]() -> View {
+    return Scope([]() -> View {
+      const auto dialog = UseDialog();
+      const auto actions = UseService<Actions>();
+      return Button("Open plugin browser").OnClick([dialog, actions] {
+        std::vector<NavigationPage> pages{{"plugins-options", "Plugins", {}, [actions](DialogContext) {
+          return PluginManagerPage({
+              {.id = "freeide.example.counter", .version = "1.0", .enabled = true,
+               .extensions = {"freeide.side-panels"}, .toggle = [actions] { *actions->toggled = true; }, .remove = [] {}},
+              {.id = "freeide.example.icons", .version = "2.0", .extensions = {"freeide.icon-themes"},
+               .toggle = [] {}, .remove = [] {}},
+          }, {}, Button("Install plugin…"), false);
+        }, true}};
+        dialog.Show(NavigationDialog, StringVariant("Settings"), std::move(pages), std::string("plugins-options"), View{});
+      });
+    });
+  }, {.application_hooks = {[&](ApplicationContext& context) { context.Provide(std::make_shared<Actions>(Actions{&toggled})); }}});
+  UiTest ui(app, {.viewport = {1000, 680}, .resource_provider = resources});
+  ui.Find(UiSelector::Text("Open plugin browser")).Tap();
+  ui.Pump(300ms);
+  const auto list = ui.Find(UiSelector::Key("plugin-list"));
+  const auto details = ui.Find(UiSelector::Key("plugin-details"));
+  const auto search = ui.Find(UiSelector::Key("plugin-search"));
+  const auto counter = ui.FindSemantics(UiSemanticSelector::Identifier("plugin-item-freeide.example.counter"));
+  const auto icons = ui.FindSemantics(UiSemanticSelector::Identifier("plugin-item-freeide.example.icons"));
+  Check(list.One().visible_bounds.x + list.One().visible_bounds.width <= details.One().visible_bounds.x,
+        "Desktop settings shows the plugin list and details side by side");
+  search.Tap();
+  search.ReplaceText("ICON-THEMES");
+  Check(!counter.Exists() && icons.Exists() && details.Find(UiSelector::Text("freeide.icon-themes")).Exists(),
+        "Plugin search filters extension points and updates the desktop selection");
+  search.ReplaceText("");
+  ui.SetWindowMetrics({.viewport = {320, 560}});
+  ui.Pump(300ms);
+  Check(list.Exists() && !details.Exists(), "Compact settings starts on the plugin list");
+  counter.PerformSemanticAction({SemanticActionKind::Activate, {}});
+  Check(!list.Exists() && details.Exists(), "Compact settings opens details in the list's place");
+  details.Find(UiSelector::Text("Disable")).Tap();
+  Check(toggled, "The detail pane calls the selected plugin action");
+  ui.Find(UiSelector::Key("plugin-back")).Tap();
+  Check(list.Exists() && !details.Exists(), "Returning from plugin details restores the list");
+}
+
 struct PluginInstallFixture {
   State<PluginInstallStatus> status{PluginInstallStatus{.filename = "side-panel-android-arm64.fpk",
       .progress = 0.42F, .log = {"Extracting resources"}}};
@@ -505,8 +551,6 @@ void PluginInstallLayout(const std::shared_ptr<PlatformResources>& resources) {
                 std::function<void()>([] {}), std::function<void()>([fixture] { fixture->approved = true; }));
           }),
           PluginInstallCard(fixture->status.Get()),
-          InstalledPluginRow(std::string(120, 'x'), "1.0.0", true,
-              Button("Disable").Key("plugin-toggle"), Button("Remove").Key("plugin-remove")),
       }.With(CrossAlign(CrossAxisAlignment::Stretch));
     });
   }, {.application_hooks = {[&fixture](ApplicationContext& context) {
@@ -527,10 +571,6 @@ void PluginInstallLayout(const std::shared_ptr<PlatformResources>& resources) {
   ui.FindSemantics(UiSemanticSelector::Identifier("plugin-log-toggle"))
       .PerformSemanticAction({SemanticActionKind::Activate, {}});
   Check(!log.Exists(), "The log can be collapsed again after failure");
-  const auto toggle = ui.Find(UiSelector::Key("plugin-toggle")).One().bounds;
-  const auto remove = ui.Find(UiSelector::Key("plugin-remove")).One().bounds;
-  Check(toggle.width >= 76 && remove.width >= 76 && remove.x + remove.width <= 320.0F,
-        "A long package ID leaves room for both management controls");
   for (const auto size : {Size{320, 360}, Size{960, 640}}) {
     fixture->approved = false;
     ui.SetWindowMetrics({.viewport = size});
@@ -558,6 +598,7 @@ int main(int argc, char** argv) {
     TitleAndStatus({360.0F, 620.0F});
     DialogActionLayout();
     PluginInstallLayout(resources);
+    PluginBrowserLayout(resources);
     ShortcutChanges();
     const auto legacy = directory.Child("legacy");
     Check(legacy.CreateDirectories() &&

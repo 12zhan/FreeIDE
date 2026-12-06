@@ -12,6 +12,8 @@ struct NavigationPage {
   huxerui::StringVariant title;
   std::vector<huxerui::StringVariant> keywords;
   std::function<huxerui::View(huxerui::DialogContext)> content;
+  // Pages with their own scroll regions receive the bounded detail area.
+  bool manages_scrolling = false;
 };
 
 huxerui::View NavigationDialog(huxerui::DialogContext context, huxerui::StringVariant title,

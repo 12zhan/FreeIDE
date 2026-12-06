@@ -64,11 +64,15 @@ View NavigationDialog(DialogContext context, StringVariant title, std::vector<Na
   }
   View content = index < pages.size() ? pages[index].content(context) : Text(l10n::no_matches);
   const auto page_key = index < pages.size() ? pages[index].id : std::string("no-results");
+  const bool manages_scrolling = index < pages.size() && pages[index].manages_scrolling;
+  View page_body = manages_scrolling
+      ? View(Column{std::move(content).With(Grow())}.With(CrossAlign(CrossAxisAlignment::Stretch)))
+      : View(ScrollView(Column{std::move(content)}.With(Spacing(10.0F), Padding(EdgeInsets{.right = 6.0F}),
+          CrossAlign(CrossAxisAlignment::Stretch))).With(ScrollBar()));
   auto detail = Column{
       index < pages.size() ? Text(pages[index].title, TextRole::Title) : View{},
       Divider(),
-      ScrollView(Column{std::move(content)}.With(Spacing(10.0F), Padding(EdgeInsets{.right = 6.0F}),
-          CrossAlign(CrossAxisAlignment::Stretch))).With(Grow(), ScrollBar(), Semantics{.identifier = page_key}).Key(page_key),
+      std::move(page_body).With(Grow(), Semantics{.identifier = page_key}).Key(page_key),
   }.With(Grow(), Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch));
   View body = compact ? View(Column{std::move(navigation), std::move(detail)}.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)))
                       : View(Row{std::move(navigation), std::move(detail)}.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Stretch)));
@@ -76,7 +80,7 @@ View NavigationDialog(DialogContext context, StringVariant title, std::vector<Na
       Row{Text(title, TextRole::Title).With(Grow()), IconButton(app::images::close, l10n::close)
           .OnClick([context] { context.Dismiss(); })}.With(CrossAlign(CrossAxisAlignment::Center)),
       std::move(body).With(Frame{.height = compact ? 480.0F : 500.0F}, ClipChildren()),
-      Column{Divider(), Row{View(footer).With(Grow()), Button(l10n::done)
+      Column{Divider(), Row{Row{footer}.With(Grow()), Button(l10n::done)
           .OnClick([context] { context.Dismiss(); }).With(DialogActionFrame(), Semantics{.identifier = "settings-done"})}
           .With(CrossAlign(CrossAxisAlignment::Center))}.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)),
       theme, compact ? 366.0F : 860.0F);

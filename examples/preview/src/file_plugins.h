@@ -1,7 +1,14 @@
 #pragma once
 
 #ifdef FREEIDE_HAS_PLUGINKIT
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
 #include <freeide_icon_theme.h>
+#include <freeide_side_panel.h>
 #include <huxerui/pluginkit.h>
 #include <huxerui/state.h>
 
@@ -14,6 +21,15 @@ struct FilePluginRule {
   std::vector<std::string> suffixes;
   std::string icon;
 };
+
+struct SidePanelInfo {
+  std::string id; // Package ID + ":" + manifest panel ID.
+  std::string title;
+  freeide::plugins::SidePanelSide side;
+  std::string icon;
+};
+
+using SidePanelHandle = huxerui::pluginkit::ExtensionHandle<freeide::plugins::SidePanel>;
 
 class FilePlugins : public std::enable_shared_from_this<FilePlugins> {
 public:
@@ -32,14 +48,22 @@ public:
   void Refresh();
   std::string_view Icon(std::string_view name) const;
   std::optional<huxerui::ImageAsset> ThemedIcon(const freeide::plugins::IconRequest& request);
+  const std::vector<SidePanelInfo>& SidePanels() const;
+  // Call on the UI thread. Keep the handle alive until the view and its callbacks have detached.
+  std::shared_ptr<SidePanelHandle> CreateSidePanel(std::string_view id);
+  // The host sets package_work to Changing and removes mounted panels before changing a package.
   huxerui::Task<void> SetEnabled(std::string id, bool enabled);
   huxerui::Task<void> Uninstall(std::string id, std::string digest);
   huxerui::Task<std::optional<std::string>> Open(FileSource source);
 
 private:
   void ReleaseIconThemes();
+  huxerui::Task<void> WaitForSidePanels(std::string plugin_id);
   std::vector<huxerui::pluginkit::PluginInfo> catalog_;
   std::vector<FilePluginRule> rules_;
+  std::vector<SidePanelInfo> side_panels_;
+  std::map<std::string, huxerui::pluginkit::ExtensionInfo, std::less<>> side_panel_factories_;
+  std::map<std::string, std::vector<std::weak_ptr<SidePanelHandle>>, std::less<>> side_panel_handles_;
   std::optional<huxerui::pluginkit::ExtensionHandle<freeide::plugins::IconTheme>> icon_theme_;
 };
 

@@ -55,6 +55,9 @@ struct WorkspaceWindowRecord {
   bool files_open = true;
   bool recents_open = true;
   std::vector<std::string> library_expanded;
+  std::string left_panel;
+  std::string right_panel;
+  float right_panel_width = 260.0F;
   bool operator==(const WorkspaceWindowRecord&) const = default;
 };
 

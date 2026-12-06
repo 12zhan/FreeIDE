@@ -2,6 +2,8 @@
 
 #ifdef FREEIDE_HAS_PLUGINKIT
 #include <algorithm>
+#include <chrono>
+#include <set>
 #include <stdexcept>
 
 #include <freeide_file_handler.h>
@@ -13,6 +15,8 @@ namespace {
 namespace hpk = huxerui::pluginkit;
 using freeide::plugins::FileHandlers;
 using freeide::plugins::IconThemes;
+using freeide::plugins::SidePanelSide;
+constexpr auto side_panel_release_timeout = std::chrono::seconds(2);
 constexpr std::size_t max_preview_size = 8 * 1024 * 1024;
 
 std::string LowerAscii(std::string_view value) {
@@ -44,6 +48,28 @@ FilePluginRule ReadRule(const hpk::ExtensionInfo& extension) {
   return rule;
 }
 
+SidePanelInfo ReadSidePanel(const hpk::ExtensionInfo& extension) {
+  const auto metadata = nlohmann::json::parse(extension.metadata_json.value_or("{}"));
+  const auto id = metadata.value("id", std::string{});
+  const auto title = metadata.value("title", std::string{});
+  const auto side = metadata.value("side", std::string{});
+  const auto icon = metadata.value("icon", std::string{});
+  if (!freeide::plugins::detail::IsIdentity(id)) {
+    throw std::invalid_argument("A side panel needs a valid id containing lowercase ASCII letters, digits, '.', '_' or '-'.");
+  }
+  if (title.size() > 128 || title.find_first_not_of(' ') == std::string::npos ||
+      std::ranges::any_of(title, [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
+    throw std::invalid_argument("A side panel needs a single-line title of at most 128 UTF-8 bytes.");
+  }
+  if (side != "left" && side != "right") {
+    throw std::invalid_argument("A side panel must declare side 'left' or 'right'.");
+  }
+  if (!icon.empty() && !freeide::plugins::detail::IsIdentity(icon)) {
+    throw std::invalid_argument("A side panel icon must be a valid icon name.");
+  }
+  return {extension.PluginId() + ':' + id, title, side == "left" ? SidePanelSide::Left : SidePanelSide::Right, icon};
+}
+
 std::size_t MatchLength(const FilePluginRule& rule, std::string_view name) {
   std::size_t length = 0;
   for (const auto& suffix : rule.suffixes) {
@@ -57,6 +83,7 @@ FilePlugins::FilePlugins(const huxerui::File& profile, huxerui::TaskScope tasks)
     : manager(profile, std::nullopt, std::move(tasks)) {
   manager.RegisterExtensionPoint(FileHandlers);
   manager.RegisterExtensionPoint(IconThemes);
+  manager.RegisterExtensionPoint(freeide::plugins::SidePanels);
 }
 
 void ValidateFilePlugin(const hpk::PackageInfo& package) {
@@ -64,9 +91,15 @@ void ValidateFilePlugin(const hpk::PackageInfo& package) {
       package.extensions.empty()) {
     throw std::invalid_argument("Choose a native FreeIDE plugin package.");
   }
+  std::set<std::string> panel_ids;
   for (const auto& extension : package.extensions) {
     if (extension.Point() == FileHandlers.id) {
       (void)ReadRule(extension);
+    } else if (extension.Point() == freeide::plugins::SidePanels.id) {
+      const auto panel = ReadSidePanel(extension);
+      if (!panel_ids.insert(panel.id).second) {
+        throw std::invalid_argument("Duplicate side panel id: " + panel.id);
+      }
     } else if (extension.Point() != IconThemes.id) {
       throw std::invalid_argument("Unsupported extension point: " + extension.Point());
     }
@@ -105,6 +138,23 @@ void FilePlugins::Refresh() {
   for (const auto& extension : manager.ListExtensions(FileHandlers)) rules.push_back(ReadRule(extension));
   std::ranges::stable_sort(rules, {}, [](const FilePluginRule& rule) { return rule.extension.PluginId(); });
   rules_ = std::move(rules);
+
+  std::vector<SidePanelInfo> panels;
+  decltype(side_panel_factories_) panel_factories;
+  for (auto extension : manager.ListExtensions(freeide::plugins::SidePanels)) {
+    try {
+      auto panel = ReadSidePanel(extension);
+      if (!panel_factories.try_emplace(panel.id, extension).second) {
+        throw std::invalid_argument("Duplicate side panel id: " + panel.id);
+      }
+      panels.push_back(std::move(panel));
+    } catch (const std::exception& error) {
+      startup_error = extension.PluginId() + ": " + error.what();
+    }
+  }
+  side_panels_ = std::move(panels);
+  side_panel_factories_ = std::move(panel_factories);
+
   ReleaseIconThemes();
   for (const auto& theme : manager.ListExtensions(IconThemes)) {
     try {
@@ -143,11 +193,50 @@ std::optional<huxerui::ImageAsset> FilePlugins::ThemedIcon(const freeide::plugin
   }
 }
 
+const std::vector<SidePanelInfo>& FilePlugins::SidePanels() const {
+  (void)revision.Get();
+  return side_panels_;
+}
+
+std::shared_ptr<SidePanelHandle> FilePlugins::CreateSidePanel(std::string_view id) {
+  const auto work = package_work.Get();
+  if (!ready.Get() || work == PackageWork::Changing || work == PackageWork::Installing) return {};
+  const auto found = side_panel_factories_.find(id);
+  if (found == side_panel_factories_.end()) return {};
+
+  const auto& extension = found->second;
+  auto& handles = side_panel_handles_[extension.PluginId()];
+  std::erase_if(handles, [](const auto& handle) { return handle.expired(); });
+  auto handle = std::make_shared<SidePanelHandle>(manager.CreateExtension(freeide::plugins::SidePanels, extension));
+  handles.emplace_back(handle);
+  return handle;
+}
+
+huxerui::Task<void> FilePlugins::WaitForSidePanels(std::string plugin_id) {
+  const auto deadline = std::chrono::steady_clock::now() + side_panel_release_timeout;
+  for (;;) {
+    const auto found = side_panel_handles_.find(plugin_id);
+    if (found == side_panel_handles_.end()) co_return;
+    auto& handles = found->second;
+    std::erase_if(handles, [](const auto& handle) { return handle.expired(); });
+    if (handles.empty()) {
+      side_panel_handles_.erase(found);
+      co_return;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      throw std::runtime_error(plugin_id + ": timed out waiting for its side panels to detach.");
+    }
+    // Let the UI reconcile and release its views before PluginKit stops the package.
+    co_await huxerui::Delay(std::chrono::milliseconds(16));
+  }
+}
+
 void FilePlugins::ReleaseIconThemes() {
   icon_theme_.reset();
 }
 
 huxerui::Task<void> FilePlugins::SetEnabled(std::string id, bool enabled) {
+  if (!enabled) co_await WaitForSidePanels(id);
   ReleaseIconThemes();
   try {
     co_await manager.SetEnabled(id, enabled);
@@ -159,6 +248,7 @@ huxerui::Task<void> FilePlugins::SetEnabled(std::string id, bool enabled) {
 }
 
 huxerui::Task<void> FilePlugins::Uninstall(std::string id, std::string digest) {
+  co_await WaitForSidePanels(id);
   ReleaseIconThemes();
   try {
     co_await manager.UninstallPackage(id, digest);

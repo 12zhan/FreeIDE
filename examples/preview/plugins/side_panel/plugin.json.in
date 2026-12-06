@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "id": "freeide.example.side-panel",
+  "version": "@PROJECT_VERSION@",
+  "target": "@package_target@",
+  "execution_modes": ["in_process"],
+  "cpp_abi": "@cpp_abi@",
+  "extensions": [
+    {
+      "point": "freeide.side-panels",
+      "metadata": {
+        "id": "counter-left",
+        "title": "Left counter",
+        "side": "left",
+        "icon": "outline"
+      }
+    },
+    {
+      "point": "freeide.side-panels",
+      "metadata": {
+        "id": "counter-right",
+        "title": "Right counter",
+        "side": "right"
+      }
+    }
+  ]
+}

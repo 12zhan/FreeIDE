@@ -293,6 +293,8 @@ constexpr float default_sidebar_width = 260.0F;
 struct PaneSizes {
   Frame sidebar{.width = default_sidebar_width, .min_width = 180.0F, .max_width = 420.0F};
   Grow sidebar_grow{0.0F};
+  Frame right_panel{.width = default_sidebar_width, .min_width = 180.0F, .max_width = 280.0F};
+  Grow right_panel_grow{0.0F};
   Frame documents{.min_width = 160.0F};
   Grow documents_grow{1.0F};
   bool operator==(const PaneSizes&) const = default;
@@ -328,6 +330,9 @@ struct Workspace {
   State<bool> showing_outline{false};
   State<bool> drawer_open{false};
   State<PaneSizes> pane_sizes{PaneSizes{}};
+  State<std::string> left_panel{std::string{}};
+  State<std::string> right_panel{std::string{}};
+  State<bool> prefer_right_panel{false};
   State<bool> picking{false};
   State<bool> showing_open_issues{false};
   State<std::shared_ptr<CloseRequest>> closing{std::shared_ptr<CloseRequest>{}};
@@ -471,6 +476,8 @@ struct FolioState {
         .sidebar_visible = workspace.sidebar_visible.Get(), .showing_outline = workspace.showing_outline.Get(),
         .files_open = workspace.files_open.Get(), .recents_open = workspace.recents_open.Get(),
         .library_expanded = workspace.library_expanded.Get(),
+        .left_panel = workspace.left_panel.Get(), .right_panel = workspace.right_panel.Get(),
+        .right_panel_width = workspace.pane_sizes->right_panel.width.value_or(default_sidebar_width),
     };
     for (const auto& folder : workspace.folders.Get()) {
       if (const auto& unresolved = folder->unresolved.Get()) {
@@ -972,6 +979,7 @@ void WorkbenchActions::Execute(FolioCommand command, bool keyboard) const {
     break;
   case FolioCommand::ToggleSidebar:
     sidebar_open = !sidebar_open.Get();
+    if (sidebar_open.Get()) workspace->prefer_right_panel = false;
     if (!modal_sidebar) {
       folio->Persist(*workspace);
     }
@@ -4882,6 +4890,170 @@ View Sidebar(WorkbenchActions actions, bool desktop) {
   }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface_container_low));
 }
 
+#ifdef FREEIDE_HAS_PLUGINKIT
+using freeide::plugins::SidePanelSide;
+
+struct MountedSidePanel {
+  std::shared_ptr<SidePanelHandle> handle;
+  View content;
+};
+
+[[huxerui::composable]]
+View PluginSidePanel(std::shared_ptr<FilePlugins> plugins, SidePanelInfo panel, std::function<void()> close) {
+  const auto mounted = UseState(std::shared_ptr<MountedSidePanel>{});
+  const auto error = UseState(std::string{});
+  const auto& colors = UseTheme().colors;
+  Lifecycle([plugins, panel, mounted, error] {
+    try {
+      if (auto handle = plugins->CreateSidePanel(panel.id)) {
+        auto content = (*handle)->Content();
+        mounted = std::make_shared<MountedSidePanel>(MountedSidePanel{std::move(handle), std::move(content)});
+      }
+    } catch (const std::exception& failure) {
+      error = failure.what();
+    }
+  }, panel.id);
+  const auto instance = mounted.Get();
+  const auto body = instance ? View(Scope([instance] { return instance->content; }))
+      : View(Text(error->empty() ? StringVariant(l10n::working) : StringVariant(error.Get())));
+  return Column{
+      Row{Text(panel.title, TextRole::Label).With(Grow()),
+          IconButton(app::images::close, l10n::close).OnClick(close)}
+          .With(Padding(EdgeInsets::Symmetric(8.0F, 2.0F)), CrossAlign(CrossAxisAlignment::Center)),
+      Divider(),
+      Column{View(body).With(Grow())}.With(Grow(), ClipChildren(), CrossAlign(CrossAxisAlignment::Stretch)),
+  }.With(Background(colors.surface_container_low), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+const ImageResource& SidePanelIcon(std::string_view icon) {
+  if (icon == "outline") return app::images::heading;
+  if (icon == "search") return app::images::search;
+  if (icon == "folder") return app::images::folder;
+  if (icon == "code") return app::images::code_block;
+  return app::images::panel_left;
+}
+
+[[huxerui::composable]]
+View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, SidePanelSide side,
+                   std::string active, bool files_visible) {
+  if (panels.empty()) return {};
+  const auto& theme = UseTheme();
+  const bool left = side == SidePanelSide::Left;
+  const auto button = [&theme](const ImageResource& icon, StringVariant label, const std::string& id,
+                               bool selected, std::function<void()> activate) -> View {
+    return IconButton(icon, label).OnClick(std::move(activate))
+        .With(Frame{.width = 36.0F, .height = 36.0F}, CornerRadius(theme.shapes.small), Tooltip(label),
+              Background(selected ? theme.colors.primary_container : Color::Transparent()),
+              Semantics{.identifier = id, .selected = selected, .expanded = selected});
+  };
+  Views buttons;
+  if (left) {
+    buttons.Add(button(app::images::folder, l10n::files, "side-panel-files",
+        files_visible, [actions] {
+          actions.workspace->left_panel = std::string{};
+          actions.workspace->prefer_right_panel = false;
+          actions.sidebar_open = true;
+          actions.folio->Persist(*actions.workspace);
+        }));
+  }
+  for (const auto& panel : panels) {
+    const bool selected = panel.id == active;
+    buttons.Add(button(SidePanelIcon(panel.icon), panel.title, "side-panel-" + panel.id, selected,
+        [actions, side, id = panel.id, selected] {
+          const auto workspace = actions.workspace;
+          if (side == SidePanelSide::Left) {
+            workspace->left_panel = selected ? std::string{} : id;
+            actions.sidebar_open = !selected;
+            workspace->prefer_right_panel = false;
+          } else {
+            workspace->right_panel = selected ? std::string{} : id;
+            workspace->prefer_right_panel = !selected;
+          }
+          actions.folio->Persist(*workspace);
+        }).Key(panel.id));
+  }
+  return ScrollView(Column{std::move(buttons)}.With(Padding(2.0F), Spacing(4.0F)))
+      .With(Frame{.width = 40.0F}, Background(theme.colors.surface_container), ScrollBar(),
+            Semantics{.identifier = left ? "side-panel-rail-left" : "side-panel-rail-right"});
+}
+#endif
+
+[[huxerui::composable]]
+View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewport) {
+  const auto workspace = actions.workspace;
+  const auto sizes = workspace->pane_sizes.Get();
+  bool left_visible = actions.sidebar_open.Get();
+  View left_content;
+  View right_content;
+  View left_rail;
+  View right_rail;
+#ifdef FREEIDE_HAS_PLUGINKIT
+  if (auto plugins = actions.folio->file_plugins; plugins && viewport != ViewportClass::Compact && plugins->ready.Get() &&
+      plugins->package_work.Get() != FilePlugins::PackageWork::Changing &&
+      plugins->package_work.Get() != FilePlugins::PackageWork::Installing) {
+    const bool expanded = viewport == ViewportClass::Expanded;
+    std::vector<SidePanelInfo> left;
+    std::vector<SidePanelInfo> right;
+    for (const auto& panel : plugins->SidePanels()) {
+      (panel.side == SidePanelSide::Left ? left : right).push_back(panel);
+    }
+    const auto make_panel = [actions, plugins](const std::vector<SidePanelInfo>& panels,
+                            State<std::string> selected, bool visible, View& content) -> std::string {
+      const auto it = std::ranges::find(panels, selected.Get(), &SidePanelInfo::id);
+      if (visible && it != panels.end()) {
+        content = PluginSidePanel(plugins, *it, [actions, selected] {
+          selected = std::string{};
+          actions.folio->Persist(*actions.workspace);
+        }).Key(it->id);
+        return it->id;
+      }
+      return {};
+    };
+    const bool right_requested = std::ranges::find(right, workspace->right_panel.Get(), &SidePanelInfo::id) != right.end();
+    if (!expanded && right_requested && workspace->prefer_right_panel.Get()) left_visible = false;
+    auto active_left = make_panel(left, workspace->left_panel, left_visible, left_content);
+    auto active_right = make_panel(right, workspace->right_panel, expanded || !left_visible, right_content);
+    const bool files_visible = left_visible && active_left.empty();
+    if (!left.empty()) {
+      left_rail = SidePanelRail(actions, std::move(left), SidePanelSide::Left, std::move(active_left), files_visible);
+    }
+    if (!right.empty()) {
+      right_rail = SidePanelRail(actions, std::move(right), SidePanelSide::Right, std::move(active_right), false);
+    }
+  }
+#endif
+  const bool right_visible = static_cast<bool>(right_content);
+  if (left_visible && !left_content) left_content = Sidebar(actions, desktop);
+  const bool split = left_visible || right_visible;
+  auto panes = SplitLayout{
+      left_visible ? Column{std::move(left_content).With(Grow())}
+          .With(sizes.sidebar, sizes.sidebar_grow, CrossAlign(CrossAxisAlignment::Stretch)).Key("sidebar") : View{},
+      DocumentArea(actions).With(split ? sizes.documents : Frame{}, split ? sizes.documents_grow : Grow{})
+          .Key("documents"),
+      right_visible ? Column{std::move(right_content).With(Grow())}
+          .With(sizes.right_panel, sizes.right_panel_grow, CrossAlign(CrossAxisAlignment::Stretch)).Key("right-panel") : View{},
+  }.OnChanged([actions, workspace, left_visible, right_visible](const std::vector<SplitChange>& changes) {
+    const std::size_t documents_index = left_visible ? 1 : 0;
+    workspace->pane_sizes.Update([&](PaneSizes& next) {
+      for (const auto& change : changes) {
+        if (change.index < documents_index) {
+          next.sidebar = change.frame;
+          next.sidebar_grow = change.grow;
+        } else if (change.index == documents_index) {
+          next.documents = change.frame;
+          next.documents_grow = change.grow;
+        } else if (right_visible) {
+          next.right_panel = change.frame;
+          next.right_panel_grow = change.grow;
+        }
+      }
+    });
+    actions.folio->Persist(*workspace);
+  }).With(Grow());
+  return Row{std::move(left_rail), std::move(panes), std::move(right_rail)}
+      .With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
 View DirtyDot(const ThemeSpec& theme, bool dirty) {
   return dirty ? Row{}.With(Frame{.width = 6.0F, .height = 6.0F},
       Background(PendingEditsColor(theme.brightness)), CornerRadius(3.0F), Semantics{.hidden = true}) : View{};
@@ -5176,8 +5348,12 @@ void InstallWorkbench(WindowContext& context) {
     workspace->library_expanded.Update([](auto& ids) { std::erase(ids, std::string{}); });
     workspace->sidebar_visible = record->sidebar_visible;
     workspace->showing_outline = record->showing_outline;
+    workspace->left_panel = std::move(record->left_panel);
+    workspace->right_panel = std::move(record->right_panel);
     workspace->pane_sizes.Update([&](PaneSizes& sizes) {
       sizes.sidebar.width = std::clamp(record->sidebar_width, *sizes.sidebar.min_width, *sizes.sidebar.max_width);
+      sizes.right_panel.width = std::clamp(record->right_panel_width, *sizes.right_panel.min_width,
+                                          *sizes.right_panel.max_width);
     });
     std::vector<Entry> folders;
     for (auto& root : record->folders) {
@@ -5368,32 +5544,11 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
 
   const auto file_icon = UseVectorImage(app::images::file_text);
   const auto folder_icon = UseVectorImage(app::images::folder);
+  const auto viewport = UseViewportClass();
   if (desktop) {
-    const auto sizes = workspace->pane_sizes.Get();
-    const bool visible = workspace->sidebar_visible.Get();
     return Column {
       WorkbenchBar(actions, true),
-      SplitLayout {
-        visible ? Sidebar(actions, true)
-            .With(sizes.sidebar, sizes.sidebar_grow).Key("sidebar") : View{},
-        DocumentArea(actions).With(visible ? sizes.documents : Frame{}, visible ? sizes.documents_grow : Grow{})
-            .Key("documents"),
-      }.OnChanged([actions, workspace, visible](const std::vector<SplitChange>& changes) {
-        if (visible) {
-          workspace->pane_sizes.Update([&](PaneSizes& sizes) {
-            for (const auto& change : changes) {
-              if (change.index == 0) {
-                sizes.sidebar = change.frame;
-                sizes.sidebar_grow = change.grow;
-              } else if (change.index == 1) {
-                sizes.documents = change.frame;
-                sizes.documents_grow = change.grow;
-              }
-            }
-          });
-          actions.folio->Persist(*workspace);
-        }
-      }).With(Grow()),
+      WorkbenchPanes(actions, true, viewport),
     }.With(CrossAlign(CrossAxisAlignment::Stretch), SafeAreaPadding(), Background(theme.colors.background),
         PaintDropFeedback{workspace->drop_feedback.Get(), theme.colors.primary, theme.colors.surface,
                           theme.colors.on_surface_variant, file_icon, folder_icon},
@@ -5412,6 +5567,10 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
         .On<DropEvents<EditorTabDrag>::Dropped>([actions](const EditorTabDrag& drag, const DropEvent& event) {
           actions.DropTabAt(drag, event.window_position);
         });
+  }
+  if (!modal_sidebar && viewport != ViewportClass::Compact) {
+    return Column{WorkbenchBar(actions, false), WorkbenchPanes(actions, false, viewport)}
+        .With(SafeAreaPadding(), CrossAlign(CrossAxisAlignment::Stretch), Background(theme.colors.background));
   }
   const auto content = Column {
     WorkbenchBar(actions, false),

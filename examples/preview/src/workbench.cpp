@@ -30,6 +30,7 @@
 #include "file_plugins.h"
 #ifdef FREEIDE_HAS_PLUGINKIT
 #include "fpk_archive.h"
+#include "plugin_install_ui.h"
 #include <freeide_file_handler.h>
 #include <nlohmann/json.hpp>
 #endif
@@ -427,14 +428,6 @@ void PruneLibraryReferences(WorkspaceRecord& record, const Removed& removed) {
     }
   }
 }
-
-#ifdef FREEIDE_HAS_PLUGINKIT
-struct PluginInstallStatus {
-  std::optional<float> progress;
-  std::vector<std::string> log;
-  bool operator==(const PluginInstallStatus&) const = default;
-};
-#endif
 
 struct FolioState {
   std::shared_ptr<SettingsStore> settings;
@@ -2466,21 +2459,11 @@ View PluginsPage(DialogContext context, WorkbenchActions actions) {
   const auto work = plugins ? plugins->package_work.Get() : Work::Idle;
   const bool busy = work != Work::Idle;
   Views rows;
-  if (busy) {
-    rows.Add(Text(work == Work::Inspecting ? l10n::plugins_inspecting :
-        work == Work::Installing ? l10n::plugins_installing : l10n::working));
-    const auto& progress = actions.folio->plugin_install_status->progress;
-    rows.Add(work == Work::Installing && progress ? ProgressBar(*progress) : ProgressBar());
-  }
   const auto& installation = actions.folio->plugin_install_status.Get();
-  if (!installation.log.empty()) {
-    rows.Add(Text(l10n::plugins_install_log, TextRole::Label));
-    std::string log;
-    for (const auto& line : installation.log) {
-      if (!log.empty()) log += '\n';
-      log += line;
-    }
-    rows.Add(ScrollView(Text(std::move(log))).With(Frame{.max_height = 150.0F}, ScrollBar()));
+  if (!installation.filename.empty()) rows.Add(PluginInstallCard(installation).Key(installation.filename));
+  if (busy && work != Work::Installing) {
+    rows.Add(Text(work == Work::Inspecting ? l10n::plugins_inspecting : l10n::working));
+    rows.Add(ProgressBar());
   }
   if (ready) {
     const auto& entries = plugins->Catalog();
@@ -2488,9 +2471,7 @@ View PluginsPage(DialogContext context, WorkbenchActions actions) {
     for (const auto& entry : entries) {
       const auto id = entry.package.id;
       const auto digest = entry.package.digest;
-      rows.Add(Row {
-        Column {Text(id, TextRole::Label), Text(entry.package.version, TextRole::Body)}
-            .With(Grow(), Spacing(3.0F)),
+      rows.Add(InstalledPluginRow(id, entry.package.version, entry.enabled,
         Button(entry.enabled ? l10n::plugins_disable : l10n::plugins_enable)
             .OnClick([tasks, plugins, message, id, enabled = entry.enabled] {
               if (plugins->package_work.Get() != Work::Idle) return;
@@ -2510,8 +2491,7 @@ View PluginsPage(DialogContext context, WorkbenchActions actions) {
           actions.tasks.Post([actions, plugins, id, digest] {
             actions.ConfirmRemovePlugin(plugins, id, digest);
           });
-        }).With(Enabled(!busy)),
-      }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)).Key(id));
+        }).With(Enabled(!busy))).Key(id));
     }
   }
   const auto error = message->empty() ? (plugins ? (ready ? plugins->startup_error : std::string{})
@@ -2519,11 +2499,11 @@ View PluginsPage(DialogContext context, WorkbenchActions actions) {
   if (!error.empty()) rows.Add(Text(error).With(Foreground(theme.colors.error)));
   else if (!ready) rows.Add(Text(plugins ? l10n::working : l10n::plugins_unavailable));
   return Column {
-    Row{Text(l10n::plugins_title, TextRole::Label).With(Grow()),
+    Flow{
         Button(l10n::plugins_install).OnClick([context, actions] {
           if (context.Dismiss()) actions.tasks.Post([actions] { actions.PickPlugin(); });
         }).With(Enabled(ready && !busy && actions.picker->CanOpenFiles()))}
-        .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+        .With(MainAlign(MainAxisAlignment::End)),
     Column{std::move(rows)}.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)),
   }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
 }
@@ -2557,7 +2537,7 @@ Task<std::vector<std::uint8_t>> ReadPluginArchive(FileReference file, std::strin
   co_return bytes;
 }
 
-std::string PluginArchiveSummary(const fpk::Archive& archive) {
+PluginPackagePreview ReadPluginPreview(const fpk::Archive& archive, std::string filename) {
   const auto manifest = nlohmann::json::parse(archive.Manifest());
   const auto id = manifest.at("id").get<std::string>();
   const auto version = manifest.at("version").get<std::string>();
@@ -2577,20 +2557,21 @@ std::string PluginArchiveSummary(const fpk::Archive& archive) {
   if (!extensions.is_array() || extensions.empty() || extensions.size() > 256) {
     throw std::runtime_error("Invalid plugin extension list");
   }
-  std::string summary = id + "  " + version + "\n" + target;
+  PluginPackagePreview preview{std::move(filename), id, version, target, {}};
   for (const auto& extension : extensions) {
     const auto point = extension.at("point").get<std::string>();
     if (point != freeide::plugins::SidePanels.id && point != freeide::plugins::IconThemes.id &&
         point != freeide::plugins::FileHandlers.id) {
       throw std::runtime_error("Unsupported extension point in plugin manifest");
     }
-    summary += "\n• " + point;
+    preview.extensions.push_back(point);
   }
-  return summary;
+  return preview;
 }
 
-void PluginInstallLog(const State<PluginInstallStatus>& status, std::optional<float> progress, std::string line) {
+void PluginInstallLog(const State<PluginInstallStatus>& status, PluginInstallPhase phase, float progress, std::string line) {
   status.Update([&](PluginInstallStatus& next) {
+    next.phase = phase;
     next.progress = progress;
     if (next.log.size() == 50) next.log.erase(next.log.begin());
     next.log.push_back(std::move(line));
@@ -2601,33 +2582,40 @@ Task<void> InstallPluginArchive(std::shared_ptr<FilePlugins> plugins, std::share
                                File temporary, TaskScope tasks, State<PluginInstallStatus> status,
                                std::shared_ptr<Resources> resources) {
   const auto text = [&](StringVariant label) { return resources->GetString(label); };
+  using Phase = PluginInstallPhase;
   plugins->startup_error.clear();
   try {
-    PluginInstallLog(status, 0.0F, text(l10n::plugins_extracting));
+    PluginInstallLog(status, Phase::Extracting, 0.0F, text(l10n::plugins_extracting));
     const auto staging = co_await RunWorker([tasks, status](std::shared_ptr<const fpk::Archive> input, const File& directory) {
       auto last_update = std::chrono::steady_clock::time_point{};
-      return input->Extract(std::filesystem::u8path(directory.Path()), [&](const fpk::Progress& update) {
+      const auto path = directory.Path();
+      const auto utf8 = std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size());
+      return input->Extract(std::filesystem::path(utf8), [&](const fpk::Progress& update) {
         const auto now = std::chrono::steady_clock::now();
         if (update.files_done != update.files_total && now - last_update < 80ms) return;
         last_update = now;
         const float progress = update.bytes_total ? static_cast<float>(update.bytes_done) / update.bytes_total : 0.0F;
         auto line = std::to_string(update.files_done) + "/" + std::to_string(update.files_total) + "  " +
             std::string(update.path);
-        tasks.Post([status, progress, line = std::move(line)] { PluginInstallLog(status, progress, line); });
+        tasks.Post([status, progress, line = std::move(line)]() mutable {
+          if (status->phase == Phase::Extracting) {
+            PluginInstallLog(status, Phase::Extracting, progress, std::move(line));
+          }
+        });
       });
     }, archive, temporary);
     const File path(staging.Path().u8string());
-    PluginInstallLog(status, std::nullopt, text(l10n::plugins_validating));
+    PluginInstallLog(status, Phase::Validating, 1.0F, text(l10n::plugins_validating));
     const auto info = co_await RunWorker([](File directory) {
       auto package = huxerui::pluginkit::PluginManager::InspectPackage(directory);
       ValidateFilePlugin(package);
       return package;
     }, path);
-    PluginInstallLog(status, std::nullopt, text(l10n::plugins_installing));
+    PluginInstallLog(status, Phase::Installing, 1.0F, text(l10n::plugins_installing));
     co_await plugins->Install(path, info.digest);
-    PluginInstallLog(status, 1.0F, text(l10n::plugins_installed));
+    PluginInstallLog(status, Phase::Installed, 1.0F, text(l10n::plugins_installed));
   } catch (const std::exception& error) {
-    PluginInstallLog(status, std::nullopt, text(l10n::plugins_install_failed) + "\n" + error.what());
+    PluginInstallLog(status, Phase::Failed, 0.0F, text(l10n::plugins_install_failed) + "\n" + error.what());
   }
   plugins->package_work = FilePlugins::PackageWork::Idle;
 }
@@ -2652,23 +2640,23 @@ void WorkbenchActions::PickPlugin() const {
       std::shared_ptr<FilePlugins> plugins;
       ~ResetInspection() { plugins->package_work = Work::Idle; }
     } reset{plugins};
+    auto filename = file->Name();
     auto bytes = co_await ReadPluginArchive(std::move(*file), self.resources->GetString(l10n::plugins_choose_archive));
-    const auto [archive, preview] = co_await RunWorker([](std::vector<std::uint8_t> data) {
+    auto [archive, preview] = co_await RunWorker([](std::vector<std::uint8_t> data, std::string name) {
       auto input = std::make_shared<const fpk::Archive>(fpk::Archive::Read(std::move(data)));
-      return std::pair{input, PluginArchiveSummary(*input)};
-    }, std::move(bytes));
-    const auto summary = preview + "\n\n" + self.resources->GetString(l10n::plugins_native_notice);
-    self.ShowChoices(l10n::plugins_install, summary, {
-        {l10n::cancel, [self] { self.ShowPlugins(); }},
-        {l10n::plugins_install, [self, plugins, archive, temporary = *self.folio->temporary_directory] {
-          if (plugins->package_work.Get() != Work::Idle) return;
-          plugins->package_work = Work::Installing;
-          self.folio->plugin_install_status = PluginInstallStatus{};
-          self.ShowPlugins();
-          self.application_tasks.Launch(InstallPluginArchive(plugins, archive, temporary, self.application_tasks,
-              self.folio->plugin_install_status, self.resources));
-        }, ChoiceTone::Primary},
-    });
+      return std::pair{input, ReadPluginPreview(*input, std::move(name))};
+    }, std::move(bytes), std::move(filename));
+    const auto install = [self, plugins, archive, filename = preview.filename,
+                          temporary = *self.folio->temporary_directory] {
+      if (plugins->package_work.Get() != Work::Idle) return;
+      plugins->package_work = Work::Installing;
+      self.folio->plugin_install_status = PluginInstallStatus{.filename = filename};
+      self.ShowPlugins();
+      self.application_tasks.Launch(InstallPluginArchive(plugins, archive, temporary, self.application_tasks,
+          self.folio->plugin_install_status, self.resources));
+    };
+    self.dialog.Show(PluginInstallConfirmation, std::move(preview),
+                     std::function<void()>([self] { self.ShowPlugins(); }), std::function<void()>(install));
   }, [self = *this](std::string error) {
     self.ShowChoices(l10n::plugins_title, std::move(error), {{l10n::close, [self] { self.ShowPlugins(); }}});
   });

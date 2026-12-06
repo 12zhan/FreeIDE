@@ -15,6 +15,7 @@ if (TARGET HuxerUI::testing)
         ../examples/preview/src/labels.cpp
         ../examples/preview/src/settings.cpp
         ../examples/preview/src/navigation_dialog.cpp
+        ../examples/preview/src/plugin_install_ui.cpp
         ../examples/preview/src/shortcut_settings.cpp
         ../examples/preview/src/shortcuts.cpp)
     huxerui_enable_codegen(folio_appearance_tests)

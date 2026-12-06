@@ -13,6 +13,7 @@
 #include "../examples/preview/src/appearance.h"
 #include "../examples/preview/src/labels.h"
 #include "../examples/preview/src/settings.h"
+#include "../examples/preview/src/plugin_install_ui.h"
 #include "folio_test_resources.h"
 
 using namespace huxerui;
@@ -484,6 +485,66 @@ void DialogActionLayout() {
         "A narrow footer wraps only between the secondary and the cancel/primary pair");
 }
 
+struct PluginInstallFixture {
+  State<PluginInstallStatus> status{PluginInstallStatus{.filename = "side-panel-android-arm64.fpk",
+      .progress = 0.42F, .log = {"Extracting resources"}}};
+  bool approved = false;
+};
+
+void PluginInstallLayout(const std::shared_ptr<PlatformResources>& resources) {
+  std::shared_ptr<PluginInstallFixture> fixture;
+  const Application app([]() -> View {
+    return Scope([]() -> View {
+      const auto fixture = UseService<PluginInstallFixture>();
+      const auto dialog = UseDialog();
+      return Column{
+          Button("Review test package").OnClick([dialog, fixture] {
+            dialog.Show(PluginInstallConfirmation,
+                PluginPackagePreview{"side-panel-android-arm64.fpk", "freeide.example.side-panel", "1.0.0",
+                    "android-arm64-v8a", {"freeide.side-panels", "freeide.side-panels"}},
+                std::function<void()>([] {}), std::function<void()>([fixture] { fixture->approved = true; }));
+          }),
+          PluginInstallCard(fixture->status.Get()),
+          InstalledPluginRow(std::string(120, 'x'), "1.0.0", true,
+              Button("Disable").Key("plugin-toggle"), Button("Remove").Key("plugin-remove")),
+      }.With(CrossAlign(CrossAxisAlignment::Stretch));
+    });
+  }, {.application_hooks = {[&fixture](ApplicationContext& context) {
+    fixture = std::make_shared<PluginInstallFixture>();
+    context.Provide(fixture);
+  }}});
+  UiTest ui(app, {.viewport = {320.0F, 520.0F}, .resource_provider = resources});
+  Check(ui.Find(UiSelector::Text("42%")).Exists(), "Extraction shows numeric progress");
+  const auto log = ui.Find(UiSelector::Key("plugin-install-log"));
+  Check(!log.Exists(), "Routine installation details start collapsed");
+  fixture->status.Update([](PluginInstallStatus& next) {
+    next.phase = PluginInstallPhase::Failed;
+    next.log.push_back("Package validation failed");
+  });
+  ui.Pump();
+  Check(log.Exists() && ui.Find(UiSelector::Text("Plugin installation failed")).Exists(),
+        "Failure opens the log and shows the failure heading");
+  ui.FindSemantics(UiSemanticSelector::Identifier("plugin-log-toggle"))
+      .PerformSemanticAction({SemanticActionKind::Activate, {}});
+  Check(!log.Exists(), "The log can be collapsed again after failure");
+  const auto toggle = ui.Find(UiSelector::Key("plugin-toggle")).One().bounds;
+  const auto remove = ui.Find(UiSelector::Key("plugin-remove")).One().bounds;
+  Check(toggle.width >= 76 && remove.width >= 76 && remove.x + remove.width <= 320.0F,
+        "A long package ID leaves room for both management controls");
+  for (const auto size : {Size{320, 360}, Size{960, 640}}) {
+    fixture->approved = false;
+    ui.SetWindowMetrics({.viewport = size});
+    ui.Pump();
+    ui.Find(UiSelector::Text("Review test package")).Tap();
+    ui.Pump(300ms);
+    Check(ui.Find(UiSelector::Key("plugin-install-confirmation")).Exists(), "Review opens a package dialog");
+    Check(ui.Find(UiSelector::Text("freeide.side-panels × 2")).Exists(), "Review groups duplicate extension points");
+    ui.Find(UiSelector::Text("Install")).Tap();
+    ui.Pump(300ms);
+    Check(fixture->approved, "The install action is reachable on small and large viewports");
+  }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -496,6 +557,7 @@ int main(int argc, char** argv) {
     TitleAndStatus({1050.0F, 640.0F});
     TitleAndStatus({360.0F, 620.0F});
     DialogActionLayout();
+    PluginInstallLayout(resources);
     ShortcutChanges();
     const auto legacy = directory.Child("legacy");
     Check(legacy.CreateDirectories() &&

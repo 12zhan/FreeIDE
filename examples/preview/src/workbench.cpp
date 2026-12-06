@@ -30,7 +30,7 @@
 #include "file_plugins.h"
 #ifdef FREEIDE_HAS_PLUGINKIT
 #include "fpk_archive.h"
-#include <freeide_project.h>
+#include "project_panel_layout.h"
 #include "plugin_install_ui.h"
 #include <freeide_file_handler.h>
 #include <nlohmann/json.hpp>
@@ -4960,7 +4960,8 @@ struct MountedSidePanel {
 };
 
 [[huxerui::composable]]
-View PluginSidePanel(std::shared_ptr<FilePlugins> plugins, SidePanelInfo panel, std::function<void()> close) {
+View PluginSidePanel(std::shared_ptr<FilePlugins> plugins, SidePanelInfo panel,
+                     freeide::plugins::ProjectContext project, std::function<void()> close) {
   const auto mounted = UseState(std::shared_ptr<MountedSidePanel>{});
   const auto error = UseState(std::string{});
   const auto& colors = UseTheme().colors;
@@ -4982,7 +4983,7 @@ View PluginSidePanel(std::shared_ptr<FilePlugins> plugins, SidePanelInfo panel, 
           IconButton(app::images::close, l10n::close).OnClick(close)}
           .With(Padding(EdgeInsets::Symmetric(8.0F, 2.0F)), CrossAlign(CrossAxisAlignment::Center)),
       Divider(),
-      Column{View(body).With(Grow())}.With(Grow(), ClipChildren(), CrossAlign(CrossAxisAlignment::Stretch)),
+      ProjectPanelBody(std::move(project), body),
   }.With(Background(colors.surface_container_low), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
@@ -5062,10 +5063,10 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
                             State<std::string> selected, bool visible, View& content) -> std::string {
       const auto it = std::ranges::find(panels, selected.Get(), &SidePanelInfo::id);
       if (visible && it != panels.end()) {
-        content = ProvideEnvironment(ActiveProject(*actions.workspace), PluginSidePanel(plugins, *it, [actions, selected] {
+        content = PluginSidePanel(plugins, *it, ActiveProject(*actions.workspace), [actions, selected] {
           selected = std::string{};
           actions.folio->Persist(*actions.workspace);
-        })).Key(it->id);
+        }).Key(it->id);
         return it->id;
       }
       return {};

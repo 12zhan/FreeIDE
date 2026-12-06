@@ -14,6 +14,7 @@
 #include "../examples/preview/src/labels.h"
 #include "../examples/preview/src/settings.h"
 #include "../examples/preview/src/plugin_install_ui.h"
+#include "../examples/preview/src/project_panel_layout.h"
 #include "folio_test_resources.h"
 
 using namespace huxerui;
@@ -531,6 +532,34 @@ void PluginBrowserLayout(const std::shared_ptr<PlatformResources>& resources) {
   Check(list.Exists() && !details.Exists(), "Returning from plugin details restores the list");
 }
 
+void ProjectPanelLayout(const std::shared_ptr<PlatformResources>& resources) {
+  using freeide::plugins::ProjectContext;
+  const Application app([]() -> View {
+    return Scope([]() -> View {
+      const auto project = UseState(ProjectContext{.id = "first", .name = "First project"});
+      auto panel = Column{
+          Button("Change project").OnClick([project] {
+            project = ProjectContext{.id = "second", .name = "Second project"};
+          }),
+          ProjectPanelBody(project.Get(), Scope([]() -> View {
+            const auto& active = UseEnvironment<ProjectContext>();
+            return Column{Text(active.name), VirtualList(20, [](std::size_t index) {
+              return Text(std::to_string(index));
+            }).ItemExtent(28.0F).With(Grow())}.With(CrossAlign(CrossAxisAlignment::Stretch));
+          })),
+      }.With(CrossAlign(CrossAxisAlignment::Stretch)).Key("plugin-panel");
+      return SplitLayout{Column{std::move(panel).With(Grow())}
+          .With(Frame{.width = 260.0F}, CrossAlign(CrossAxisAlignment::Stretch)),
+          Text("Editor").With(Grow())};
+    });
+  });
+  UiTest ui(app, {.viewport = {900, 600}, .resource_provider = resources});
+  Check(ui.Find(UiSelector::Text("First project")).Exists(), "The plugin body inherits the project's environment");
+  ui.Find(UiSelector::Text("Change project")).Tap();
+  Check(ui.Find(UiSelector::Text("Second project")).Exists() && !ui.Find(UiSelector::Text("First project")).Exists(),
+        "Project changes update the mounted plugin inside a split pane");
+}
+
 struct PluginInstallFixture {
   State<PluginInstallStatus> status{PluginInstallStatus{.filename = "side-panel-android-arm64.fpk",
       .progress = 0.42F, .log = {"Extracting resources"}}};
@@ -599,6 +628,7 @@ int main(int argc, char** argv) {
     DialogActionLayout();
     PluginInstallLayout(resources);
     PluginBrowserLayout(resources);
+    ProjectPanelLayout(resources);
     ShortcutChanges();
     const auto legacy = directory.Child("legacy");
     Check(legacy.CreateDirectories() &&

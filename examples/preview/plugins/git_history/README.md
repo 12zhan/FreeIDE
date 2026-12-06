@@ -1,0 +1,19 @@
+# FreeIDE Git History
+
+Install the `.fpk` for your platform in **Settings → Plugins → Install plugin…**. Open **Git** in the left rail of a desktop-size or tablet-size workbench, then choose **Open repository…** and select a repository folder. Click a commit to see its full ID, message and branch references. **Refresh** reads the selected repository again.
+
+The panel reads up to 200 commits reachable from HEAD, local branches and locally stored remote-tracking branches. It shows parent and merge edges in topological order. The plugin runs locally with a statically linked libgit2 and requires no Git executable. It reads commit history without changing the repository.
+
+On Android, select a folder through the system picker. The document provider must expose the `.git` directory or the contents of a bare repository. The plugin copies Git metadata to temporary app storage for reading. Android snapshots support ordinary SHA-1 repositories with loose or packed objects and use at most 1 GiB of storage. Linked worktrees, alternate object stores and reftable repositories are outside the Android snapshot format.
+
+## Build
+
+Use CMake 3.24 or newer and the same HuxerUI SDK, compiler ABI and configuration as the target FreeIDE build. Publish the app SDK with `FreeIDE-plugin-sdk`. Configure this directory with the matching platform toolchain and set `HUXERUI_HOME` and `FREEIDE_PLUGIN_SDK`. For Android arm64, use the matching NDK, `ANDROID_ABI=arm64-v8a` and `ANDROID_STL=c++_shared`.
+
+```sh
+cmake --build BUILD_DIR --config CONFIG --target freeide-git-history-package
+python3 /path/to/FreeIDE-plugin-sdk/pack_fpk.py \
+  BUILD_DIR/packages/freeide-git-history/CONFIG freeide-git-history.fpk
+```
+
+The build pins libgit2 1.9.2. An offline build can pass a matching source checkout through `-DFETCHCONTENT_SOURCE_DIR_GIT2=/path/to/libgit2`. To run the history and graph tests without a FreeIDE SDK, configure with `-DFREEIDE_GIT_HISTORY_PLUGIN=OFF -DFREEIDE_GIT_HISTORY_TESTS=ON`, build `git_history_tests` and run CTest. The package includes the license notices for libgit2 and Lib-PluginKit.

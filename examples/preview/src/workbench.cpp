@@ -30,6 +30,7 @@
 #include "file_plugins.h"
 #ifdef FREEIDE_HAS_PLUGINKIT
 #include "fpk_archive.h"
+#include <freeide_project.h>
 #include "plugin_install_ui.h"
 #include <freeide_file_handler.h>
 #include <nlohmann/json.hpp>
@@ -328,6 +329,7 @@ struct Workspace {
   State<DocumentId> selected{0};
   State<DockTree> editors{DockTree{}};
   State<std::vector<Entry>> folders{std::vector<Entry>{}};
+  State<std::uint64_t> active_project{0};
   State<bool> files_open{true};
   State<bool> external_open{true};
   State<bool> recents_open{true};
@@ -369,6 +371,9 @@ struct Workspace {
     const auto panel = PanelId(tab->id);
     if (editors->Contains(panel)) editors = editors->Select(panel);
     selected = tab->id;
+    auto root = tab->source_folder.Get();
+    while (root && !root->parent.expired()) root = root->parent.lock();
+    if (root && root->mounted.Get()) active_project = root->id;
   }
 
   void DockTab(const Tab& tab, DocumentId anchor, DockPlacement placement) const {
@@ -2193,6 +2198,7 @@ Task<Entry> WorkbenchActions::AddFolder(FileSource directory, std::string recent
   for (const auto folder : workspace->folders.Get()) {
     if ((identity && identity == folder->identity) || (!recent_id.empty() && recent_id == folder->recent_id)) {
       folder->mounted = true;
+      workspace->active_project = folder->id;
       if (!recent_id.empty()) {
         folder->recent_id = std::move(recent_id);
       }
@@ -2219,6 +2225,7 @@ Task<Entry> WorkbenchActions::AddFolder(FileSource directory, std::string recent
   });
   folder->recent_id = std::move(recent_id);
   workspace->folders.Update([&](auto& roots) { roots.push_back(folder); });
+  workspace->active_project = folder->id;
   SetExpanded(folder, true);
   co_return folder;
 }
@@ -4926,6 +4933,27 @@ View Sidebar(WorkbenchActions actions, bool desktop) {
 #ifdef FREEIDE_HAS_PLUGINKIT
 using freeide::plugins::SidePanelSide;
 
+freeide::plugins::ProjectContext ActiveProject(const Workspace& workspace) {
+  const auto active = workspace.active_project.Get();
+  Entry root;
+  for (const auto& folder : workspace.folders.Get()) {
+    if (!folder->mounted.Get() || !folder->directory) continue;
+    root = folder;
+    if (folder->id == active) break;
+  }
+  if (!root) return {};
+  // Observe grant replacement as well as mount and selection changes.
+  (void)root->load.Get();
+  (void)root->unresolved.Get();
+  const auto reference = root->directory->SharedReference();
+  const auto local = root->directory->AsFile();
+  auto id = workspace.id + ":" + std::to_string(root->id);
+  if (reference) id += ":" + std::to_string(reinterpret_cast<std::uintptr_t>(reference.get()));
+  else if (local) id += ":" + local->Path();
+  return {std::move(id), root->name, reference, local};
+}
+
+
 struct MountedSidePanel {
   std::shared_ptr<SidePanelHandle> handle;
   View content;
@@ -5034,10 +5062,10 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
                             State<std::string> selected, bool visible, View& content) -> std::string {
       const auto it = std::ranges::find(panels, selected.Get(), &SidePanelInfo::id);
       if (visible && it != panels.end()) {
-        content = PluginSidePanel(plugins, *it, [actions, selected] {
+        content = ProvideEnvironment(ActiveProject(*actions.workspace), PluginSidePanel(plugins, *it, [actions, selected] {
           selected = std::string{};
           actions.folio->Persist(*actions.workspace);
-        }).Key(it->id);
+        })).Key(it->id);
         return it->id;
       }
       return {};

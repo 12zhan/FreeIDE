@@ -1,6 +1,7 @@
 #include "git_history.h"
 #include "repository_source.h"
 
+#include <freeide_project.h>
 #include <freeide_side_panel.h>
 #include <huxerui/huxerui.h>
 #include <huxerui/pluginkit/plugin.h>
@@ -19,6 +20,7 @@ static_assert(std::string_view(huxerui::pluginkit::detail::CppAbi) == FREEIDE_EX
 namespace {
 using namespace huxerui;
 using namespace git_history;
+using freeide::plugins::ProjectContext;
 
 struct Labels {
   bool chinese;
@@ -26,7 +28,6 @@ struct Labels {
 };
 
 struct PanelState {
-  std::shared_ptr<const FileReference> repository;
   std::shared_ptr<const History> history;
   std::string error;
   bool loading = false;
@@ -116,84 +117,80 @@ View CommitRow(const git_history::Row& row, std::size_t lanes, const ThemeSpec& 
       .OnClick([dialogs, row, labels] { dialogs.Show(CommitDetails, row, labels); }).Key(row.id);
 }
 
-Task<void> LoadHistory(State<PanelState> state, std::shared_ptr<FilePicker> picker,
-                       ApplicationHandle application, bool choose) {
+Task<void> LoadHistory(State<PanelState> state, ProjectContext project, ApplicationHandle application) {
   try {
-    auto selected = state->repository;
-    if (choose) {
-      auto picked = co_await picker->OpenDirectoryAsync();
-      selected = picked ? std::make_shared<const FileReference>(std::move(*picked)) : nullptr;
-    }
-    if (selected) {
-      auto source = co_await PrepareRepository(*selected, application.Directories().temporary_directory);
-      auto history = co_await RunWorker([](RepositorySource repository) {
-        const auto path = repository.directory.Path();
-        const auto utf8 = std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size());
-        return std::make_shared<const History>(load(std::filesystem::path(utf8)));
-      }, source);
-      state = PanelState{.repository = std::move(selected), .history = std::move(history)};
-      co_return;
-    }
+    auto source = co_await PrepareRepository(std::move(project.reference), std::move(project.local_directory),
+                                             application.Directories().temporary_directory);
+    auto history = co_await RunWorker([](RepositorySource repository) {
+      const auto path = repository.directory.Path();
+      const auto utf8 = std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size());
+      return std::make_shared<const History>(load(std::filesystem::path(utf8)));
+    }, source);
+    state = PanelState{.history = std::move(history)};
   } catch (const std::exception& error) {
-    state.Update([&](PanelState& next) { next.error = error.what(); });
+    state = PanelState{.error = error.what()};
   }
-  state.Update([](PanelState& next) { next.loading = false; });
+}
+
+View ProjectHistoryPanel(ProjectContext project) {
+  const auto& theme = UseTheme();
+  const Labels labels{UseEnvironment<Locale>().LanguageTag().starts_with("zh")};
+  const auto application = UseApplication();
+  const auto tasks = UseTaskScope();
+  const auto dialogs = UseDialog();
+  const auto state = UseState(PanelState{});
+  const auto value = state.Get();
+  const auto load_history = [state, project, application, tasks] {
+    if (state->loading) return;
+    state.Update([](PanelState& next) { next.loading = true; next.error.clear(); });
+    tasks.Launch(LoadHistory(state, project, application));
+  };
+  Lifecycle(load_history, project.id);
+  auto toolbar = Flow{
+      Button(labels("Refresh", "刷新")).OnClick(load_history).With(Enabled(!value.loading)),
+  }.With(Spacing(6.0F));
+  const auto info = value.history && !value.history->head_branch.empty()
+      ? project.name + "  ·  " + value.history->head_branch : project.name;
+  auto title = Text(info, TextRole::Label).LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Tooltip(info));
+  View body;
+  if (value.history && !value.history->rows.empty()) {
+    const auto history = value.history;
+    const float extent = std::max(42.0F, 2.25F * theme.typography.body_medium + 8.0F);
+    body = VirtualList(history->rows.size(), [history, theme, dialogs, labels, extent](std::size_t index) {
+      return CommitRow(history->rows[index], history->lane_count, theme, dialogs, labels, extent);
+    }).ItemExtent(extent).With(Grow(), ScrollBar());
+  } else if (!value.loading && value.error.empty() && value.history) {
+    const auto message = value.history->error.empty()
+        ? labels("This repository has no commits.", "此仓库还没有提交。") : value.history->error;
+    body = Text(StringVariant(message)).With(Padding(10.0F), Foreground(theme.colors.on_surface_variant));
+  }
+  return Column{
+      Column{std::move(toolbar), std::move(title)}.With(Padding(8.0F), Spacing(5.0F),
+          CrossAlign(CrossAxisAlignment::Stretch)),
+      Divider(),
+      value.loading ? View(ProgressBar()) : View{},
+      value.error.empty() ? View{} : View(Text(value.error).With(Padding(8.0F), Foreground(theme.colors.error))),
+      std::move(body),
+      value.history && value.history->truncated
+          ? View(Text(labels("Showing up to 200 commits", "最多显示 200 条提交"), TextRole::Label)
+                .With(Padding(8.0F), Foreground(theme.colors.on_surface_variant))) : View{},
+      value.history && value.history->graph_truncated
+          ? View(Text(labels("Some branch lines are hidden", "部分分支连线已省略"), TextRole::Label)
+                .With(Padding(8.0F), Foreground(theme.colors.on_surface_variant))) : View{},
+  }.With(CrossAlign(CrossAxisAlignment::Stretch), ClipChildren());
 }
 
 View HistoryPanel() {
-  return Scope([] {
-    const auto& theme = UseTheme();
-    const Labels labels{UseEnvironment<Locale>().LanguageTag().starts_with("zh")};
-    const auto application = UseApplication();
-    const auto picker = UseService<FilePicker>();
-    const auto tasks = UseTaskScope();
-    const auto dialogs = UseDialog();
-    const auto state = UseState(PanelState{});
-    const auto value = state.Get();
-    const auto load_history = [state, picker, application, tasks](bool choose) {
-      if (state->loading) return;
-      state.Update([](PanelState& next) { next.loading = true; next.error.clear(); });
-      tasks.Launch(LoadHistory(state, picker, application, choose));
-    };
-    auto toolbar = Flow{
-        Button(labels("Open repository…", "打开仓库…")).OnClick([load_history] { load_history(true); })
-            .With(Enabled(!value.loading && picker->CanOpenDirectories())),
-        value.repository ? View(Button(labels("Refresh", "刷新")).OnClick([load_history] { load_history(false); })
-            .With(Enabled(!value.loading))) : View{},
-    }.With(Spacing(6.0F));
-    View title;
-    if (value.repository) {
-      const auto info = value.history && !value.history->head_branch.empty()
-          ? value.repository->Name() + "  ·  " + value.history->head_branch : value.repository->Name();
-      title = Text(info, TextRole::Label).LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Tooltip(info));
+  return Scope([]() -> View {
+    auto project = UseEnvironment<ProjectContext>();
+    if (project.id.empty()) {
+      const Labels labels{UseEnvironment<Locale>().LanguageTag().starts_with("zh")};
+      return Text(labels("Open a project in the editor to view its Git history.", "在编辑器中打开项目以查看 Git 历史。"))
+          .With(Padding(10.0F), Foreground(UseTheme().colors.on_surface_variant));
     }
-    View body;
-    if (value.history && !value.history->rows.empty()) {
-      const auto history = value.history;
-      const float extent = std::max(42.0F, 2.25F * theme.typography.body_medium + 8.0F);
-      body = VirtualList(history->rows.size(), [history, theme, dialogs, labels, extent](std::size_t index) {
-        return CommitRow(history->rows[index], history->lane_count, theme, dialogs, labels, extent);
-      }).ItemExtent(extent).With(Grow(), ScrollBar());
-    } else if (!value.loading && value.error.empty()) {
-      const auto message = !value.history ? labels("Choose a Git repository to view its history.", "选择 Git 仓库以查看提交历史。")
-          : value.history->error.empty() ? labels("This repository has no commits.", "此仓库还没有提交。")
-                                        : value.history->error;
-      body = Text(StringVariant(message)).With(Padding(10.0F), Foreground(theme.colors.on_surface_variant));
-    }
-    return Column{
-        Column{std::move(toolbar), std::move(title)}.With(Padding(8.0F), Spacing(5.0F),
-            CrossAlign(CrossAxisAlignment::Stretch)),
-        Divider(),
-        value.loading ? View(ProgressBar()) : View{},
-        value.error.empty() ? View{} : View(Text(value.error).With(Padding(8.0F), Foreground(theme.colors.error))),
-        std::move(body),
-        value.history && value.history->truncated
-            ? View(Text(labels("Showing up to 200 commits", "最多显示 200 条提交"), TextRole::Label)
-                  .With(Padding(8.0F), Foreground(theme.colors.on_surface_variant))) : View{},
-        value.history && value.history->graph_truncated
-            ? View(Text(labels("Some branch lines are hidden", "部分分支连线已省略"), TextRole::Label)
-                  .With(Padding(8.0F), Foreground(theme.colors.on_surface_variant))) : View{},
-    }.With(CrossAlign(CrossAxisAlignment::Stretch), ClipChildren());
+    // Changing the project retires the previous State and TaskScope, including any in-flight history load.
+    const auto project_id = project.id;
+    return Scope(ProjectHistoryPanel, std::move(project)).Key(project_id);
   });
 }
 

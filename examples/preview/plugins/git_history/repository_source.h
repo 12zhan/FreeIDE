@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include <huxerui/file.h>
 
@@ -20,12 +21,15 @@ class RepositorySource {
   std::shared_ptr<const void> owner_;
   bool snapshot_;
 
-  friend huxerui::Task<RepositorySource> PrepareRepository(huxerui::FileReference selected,
+  friend huxerui::Task<RepositorySource> PrepareRepository(std::shared_ptr<const huxerui::FileReference> selected,
+                                                           std::optional<huxerui::File> local_directory,
                                                            huxerui::File temporary_directory);
 };
 
-/// Retains a local picker grant or stages an ordinary SHA-1 Git repository under the app's temporary directory.
+/// Opens a local project directory (retaining its grant) or stages an ordinary SHA-1 Git repository.
 /// The provider snapshot is a bounded best-effort view of a live repository. Failures throw an exception.
-huxerui::Task<RepositorySource> PrepareRepository(huxerui::FileReference selected, huxerui::File temporary_directory);
+huxerui::Task<RepositorySource> PrepareRepository(std::shared_ptr<const huxerui::FileReference> selected,
+                                                  std::optional<huxerui::File> local_directory,
+                                                  huxerui::File temporary_directory);
 
 } // namespace git_history

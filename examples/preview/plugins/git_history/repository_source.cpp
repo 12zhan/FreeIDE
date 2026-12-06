@@ -347,17 +347,22 @@ Task<Entries> LocateMetadata(SnapshotWriter& writer, const FileReference& select
 RepositorySource::RepositorySource(huxerui::File directory, std::shared_ptr<const void> owner, bool snapshot)
     : directory(std::move(directory)), owner_(std::move(owner)), snapshot_(snapshot) {}
 
-huxerui::Task<RepositorySource> PrepareRepository(huxerui::FileReference selected, huxerui::File temporary_directory) {
+huxerui::Task<RepositorySource> PrepareRepository(std::shared_ptr<const huxerui::FileReference> selected,
+                                                  std::optional<huxerui::File> local_directory,
+                                                  huxerui::File temporary_directory) {
   using huxerui::FileType;
-  if (selected.Type() != FileType::Directory) Fail("Choose a Git repository folder");
-  if (auto local = selected.AsFile()) {
-    co_return RepositorySource(std::move(*local), std::make_shared<huxerui::FileReference>(std::move(selected)), false);
+  if (local_directory) {
+    co_return RepositorySource(std::move(*local_directory), std::move(selected), false);
+  }
+  if (!selected || selected->Type() != FileType::Directory) Fail("The project is not an accessible directory");
+  if (auto local = selected->AsFile()) {
+    co_return RepositorySource(std::move(*local), std::move(selected), false);
   }
 
   auto stage = co_await huxerui::RunWorker(CreateStage, std::move(temporary_directory));
   auto directory = huxerui::File(fs::path(stage->path).generic_u8string());
   SnapshotWriter writer(stage);
-  auto entries = co_await LocateMetadata(writer, selected);
+  auto entries = co_await LocateMetadata(writer, *selected);
   if (Find(entries, "commondir")) Fail("Linked Git worktrees are unsupported by Git history snapshots");
   if (Find(entries, "reftable")) Fail("Git reftable storage is unsupported by Git history snapshots");
 

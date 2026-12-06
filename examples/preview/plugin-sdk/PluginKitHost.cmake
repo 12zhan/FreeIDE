@@ -101,6 +101,7 @@ add_custom_target(FreeIDE-plugin-sdk
         "${CMAKE_CURRENT_LIST_DIR}/freeide_file_handler.h"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_icon_theme.h"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_side_panel.h"
+        "${CMAKE_CURRENT_LIST_DIR}/freeide_project.h"
         "${CMAKE_CURRENT_LIST_DIR}/pack_fpk.py" "${sdk_directory}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${pluginkit_license}"
         "${sdk_directory}/LICENSE-Lib-PluginKit.txt"

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <variant>
 
 #include <huxerui/file.h>
@@ -18,6 +19,7 @@ public:
   /// Returns the local path when the source exposes one. The path does not carry the picker grant.
   std::optional<huxerui::File> AsFile() const;
   const huxerui::FileReference* Reference() const;
+  std::shared_ptr<const huxerui::FileReference> SharedReference() const;
   huxerui::Task<huxerui::IoResult<huxerui::Bytes>> ReadBytesAsync() const;
   huxerui::Task<huxerui::IoResult<std::vector<FileSource>>> ListChildrenAsync() const;
   huxerui::Task<huxerui::IoResult<FileSource>> CreateDirectoryAsync(std::string name) const;
@@ -28,7 +30,7 @@ private:
   static huxerui::Task<huxerui::IoResult<FileSource>> CreateDirectory(FileSource directory, std::string name);
   static huxerui::Task<huxerui::IoResult<FileSource>> CopyFileFrom(FileSource directory, huxerui::File source,
                                                                 std::string name);
-  std::variant<huxerui::FileReference, huxerui::File> source_;
+  std::variant<std::shared_ptr<const huxerui::FileReference>, huxerui::File> source_;
   huxerui::FileType type_;
   bool writable_;
 };

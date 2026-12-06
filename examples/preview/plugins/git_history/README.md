@@ -1,10 +1,10 @@
 # FreeIDE Git History
 
-Install the `.fpk` for your platform in **Settings → Plugins → Install plugin…**. Open **Git** in the left rail of a desktop-size or tablet-size workbench, then choose **Open repository…** and select a repository folder. Click a commit to see its full ID, message and branch references. **Refresh** reads the selected repository again.
+Install the `.fpk` for your platform in **Settings → Plugins → Install plugin…**. Open a project folder in FreeIDE, then open **Git** in the left rail of a desktop-size or tablet-size workbench. Starting with version 0.2.0, Git history automatically follows the project's selected root when it changes. Click a commit to see its full ID, message and branch references. **Refresh** reads the current project again. A host without project context support shows the same prompt as a workbench with no open project.
 
 The panel reads up to 200 commits reachable from HEAD, local branches and locally stored remote-tracking branches. It shows parent and merge edges in topological order. The plugin runs locally with a statically linked libgit2 and requires no Git executable. It reads commit history without changing the repository.
 
-On Android, select a folder through the system picker. The document provider must expose the `.git` directory or the contents of a bare repository. The plugin copies Git metadata to temporary app storage for reading. Android snapshots support ordinary SHA-1 repositories with loose or packed objects and use at most 1 GiB of storage. Linked worktrees, alternate object stores and reftable repositories are outside the Android snapshot format.
+The plugin reads local project directories directly. When an Android project uses a document provider, the provider must expose the `.git` directory or the contents of a bare repository. The plugin copies Git metadata to temporary app storage for reading. Android snapshots support ordinary SHA-1 repositories with loose or packed objects and use at most 1 GiB of storage. Linked worktrees, alternate object stores and reftable repositories are outside the Android snapshot format.
 
 ## Build
 

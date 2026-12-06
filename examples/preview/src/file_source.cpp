@@ -5,13 +5,15 @@ using namespace huxerui;
 namespace folio {
 
 FileSource::FileSource(FileReference reference)
-    : source_(std::move(reference)), type_(Reference()->Type()), writable_(Reference()->CanWrite()) {}
+    : source_(std::make_shared<const FileReference>(std::move(reference))),
+      type_(Reference()->Type()), writable_(Reference()->CanWrite()) {}
 
 FileSource::FileSource(File file, FileType type, bool writable)
     : source_(std::move(file)), type_(type), writable_(writable) {}
 
 std::string FileSource::Name() const {
-  return std::visit([](const auto& source) { return source.Name(); }, source_);
+  if (const auto* reference = Reference()) return reference->Name();
+  return std::get<File>(source_).Name();
 }
 
 FileType FileSource::Type() const { return type_; }
@@ -24,10 +26,16 @@ std::optional<File> FileSource::AsFile() const {
   return std::get<File>(source_);
 }
 
-const FileReference* FileSource::Reference() const { return std::get_if<FileReference>(&source_); }
+const FileReference* FileSource::Reference() const { return SharedReference().get(); }
+
+std::shared_ptr<const FileReference> FileSource::SharedReference() const {
+  const auto* reference = std::get_if<std::shared_ptr<const FileReference>>(&source_);
+  return reference ? *reference : nullptr;
+}
 
 Task<IoResult<Bytes>> FileSource::ReadBytesAsync() const {
-  return std::visit([](const auto& source) { return source.ReadBytesAsync(); }, source_);
+  if (const auto* reference = Reference()) return reference->ReadBytesAsync();
+  return std::get<File>(source_).ReadBytesAsync();
 }
 
 Task<IoResult<std::vector<FileSource>>> FileSource::ListChildrenAsync() const {

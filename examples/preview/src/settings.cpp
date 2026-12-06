@@ -10,6 +10,7 @@
 #include <huxerui/huxerui.h>
 
 #include "shortcut_settings.h"
+#include "navigation_dialog.h"
 #include "app_resources.h"
 
 using namespace huxerui;
@@ -105,6 +106,14 @@ FolioSettings LoadSettings(const std::optional<File>& directory) {
     const auto value = line.substr(separator + 1);
     if (key == "theme" && (value == system_theme || std::ranges::find(themes, value, &ThemePreset::id) != themes.end())) {
       settings.theme = value;
+    } else if (key == "ui_font_percent") {
+      int percent = 0;
+      const auto end = value.data() + value.size();
+      const auto parsed = std::from_chars(value.data(), end, percent);
+      if (parsed.ec == std::errc{} && parsed.ptr == end && percent >= ui_font_percent_min &&
+          percent <= ui_font_percent_max && (percent - ui_font_percent_min) % ui_font_percent_step == 0) {
+        settings.ui_font_percent = percent;
+      }
     } else if (key == "text_size") {
       ReadChoice(value, editor_text_sizes, settings.editor.text_size);
     } else if (key == "reading_width") {
@@ -129,6 +138,7 @@ FolioSettings LoadSettings(const std::optional<File>& directory) {
 std::string SerializeSettings(const FolioSettings& settings) {
   auto content = "theme=" + settings.theme + "\ntext_size=" + std::to_string(settings.editor.text_size) +
       "\nreading_width=" + std::to_string(settings.editor.reading_width) + "\n";
+  if (settings.ui_font_percent != 100) content += "ui_font_percent=" + std::to_string(settings.ui_font_percent) + "\n";
   if (!settings.editor.code_font.empty()) content += "code_font=" + settings.editor.code_font + "\n";
   if (settings.editor.use_system_code_font) content += "use_system_code_font=1\n";
   for (const auto& rule : settings.editor.syntax_rules) content += "syntax_rule=" + rule + "\n";
@@ -311,20 +321,7 @@ View AppearancePage(const ThemeSpec& theme, bool compact, const std::string& act
 
 [[huxerui::composable]]
 View CodeSettings(const ThemeSpec& theme, const EditorSettings& editor, std::shared_ptr<SettingsStore> store) {
-  static constexpr std::string_view example = R"grammar({
-  "name": "demo",
-  "fileSuffixes": [".demo"],
-  "states": {"default": [
-    {"pattern": "\\b(let|print)\\b", "style": "keyword"},
-    {"pattern": "#[^\\r\\n]*", "style": "comment"}
-  ]}
-})grammar";
   const auto font = UseState(TextEditingValue::FromText(editor.code_font));
-  const auto grammar = UseState(TextEditingValue{});
-  const auto status = UseState(std::string{});
-  const auto busy = UseState(false);
-  const auto picker = UseService<FilePicker>();
-  const auto tasks = UseTaskScope();
   const auto save_font = [store, font](std::string name, bool use_system = false) {
     const auto first = name.find_first_not_of(" \t");
     name = first == name.npos ? "" : name.substr(first, name.find_last_not_of(" \t") - first + 1);
@@ -336,6 +333,40 @@ View CodeSettings(const ThemeSpec& theme, const EditorSettings& editor, std::sha
   };
   const bool valid_font = !font->composition && font->text.size() <= 128 &&
       std::ranges::none_of(font->text, [](unsigned char c) { return c < 32; });
+  const auto preview_family = CodeFontFamily(editor);
+  return Column {
+    SectionLabel(l10n::code_font, theme),
+    TextField(font).Label(l10n::code_font_family).Variant(TextFieldVariant::Outlined)
+        .Placeholder(l10n::code_font_bundled)
+        .OnChanged([font](const TextEditingValue& next) { font = next; }),
+    Flow {
+      Button(l10n::apply).OnClick([save_font, font] { save_font(font->text); }).With(Enabled(valid_font)),
+      Button(l10n::code_font_bundled).OnClick([save_font] { save_font({}); })
+          .With(Enabled(editor.use_system_code_font || !editor.code_font.empty())),
+      Button(l10n::code_font_reset).OnClick([save_font] { save_font({}, true); })
+          .With(Enabled(!editor.use_system_code_font)),
+    }.With(Spacing(6.0F)),
+    Text("if (i != 0) return i >= 1;  0O 1l").Style(TextStyle{
+        Font::FromFamily(preview_family, static_cast<float>(editor.text_size)), theme.colors.on_surface}),
+
+  }.With(Spacing(9.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+[[huxerui::composable]]
+View SyntaxPage(const ThemeSpec& theme, std::shared_ptr<SettingsStore> store) {
+  static constexpr std::string_view example = R"grammar({
+  "name": "demo",
+  "fileSuffixes": [".demo"],
+  "states": {"default": [
+    {"pattern": "\\b(let|print)\\b", "style": "keyword"},
+    {"pattern": "#[^\\r\\n]*", "style": "comment"}
+  ]}
+})grammar";
+  const auto grammar = UseState(TextEditingValue{});
+  const auto status = UseState(std::string{});
+  const auto busy = UseState(false);
+  const auto picker = UseService<FilePicker>();
+  const auto tasks = UseTaskScope();
   const auto installed_message = UseString(l10n::syntax_installed);
   const auto install = [store, status, installed_message](std::string_view json) {
     auto error = store->InstallSyntax(json);
@@ -357,22 +388,7 @@ View CodeSettings(const ThemeSpec& theme, const EditorSettings& editor, std::sha
       }),
     }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)).Key(rule->name));
   }
-  const auto preview_family = CodeFontFamily(editor);
   return Column {
-    SectionLabel(l10n::code_font, theme),
-    TextField(font).Label(l10n::code_font_family).Variant(TextFieldVariant::Outlined)
-        .Placeholder(l10n::code_font_bundled)
-        .OnChanged([font](const TextEditingValue& next) { font = next; }),
-    Flow {
-      Button(l10n::apply).OnClick([save_font, font] { save_font(font->text); }).With(Enabled(valid_font)),
-      Button(l10n::code_font_bundled).OnClick([save_font] { save_font({}); })
-          .With(Enabled(editor.use_system_code_font || !editor.code_font.empty())),
-      Button(l10n::code_font_reset).OnClick([save_font] { save_font({}, true); })
-          .With(Enabled(!editor.use_system_code_font)),
-    }.With(Spacing(6.0F)),
-    Text("if (i != 0) return i >= 1;  0O 1l").Style(TextStyle{
-        Font::FromFamily(preview_family, static_cast<float>(editor.text_size)), theme.colors.on_surface}),
-    Divider(),
     SectionLabel(l10n::syntax_rules, theme),
     Text(l10n::syntax_rules_hint, TextRole::Label).With(Foreground(theme.colors.on_surface_variant)),
     Column {std::move(rules)}.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)),
@@ -445,8 +461,6 @@ View EditorPage(const ThemeSpec& theme, bool compact, const EditorSettings& edit
   }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
-enum class SettingsPage : std::size_t { Appearance, Editor, Keyboard };
-constexpr std::array page_ids{"appearance-options", "editor-options", "keyboard-shortcuts"};
 
 } // namespace
 
@@ -539,70 +553,65 @@ void SettingsStore::Set(FolioSettings value) {
 }
 
 [[huxerui::composable]]
-View SettingsDialog(DialogContext context) {
+View SettingsAppearance() {
+  const auto store = UseService<SettingsStore>();
+  const auto& theme = UseTheme();
+  const auto& settings = store->Get();
+  const auto draft_scale = UseState(std::optional<float>{});
+  const float displayed_scale = draft_scale.Get().value_or(static_cast<float>(settings.ui_font_percent));
+  return Column{
+    Row{SectionLabel(l10n::ui_font_scale, theme).With(Grow()),
+        SettingsLabel(std::to_string(static_cast<int>(displayed_scale)) + "%", theme)}
+        .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+    Slider(displayed_scale).Range(ui_font_percent_min, ui_font_percent_max).Step(ui_font_percent_step)
+        .OnChanged([draft_scale](float value) { draft_scale = value; })
+        .OnCommitted([store, draft_scale](float value) {
+          auto next = store->Get();
+          next.ui_font_percent = static_cast<int>(value);
+          store->Set(std::move(next));
+          draft_scale = std::nullopt;
+        })
+        .OnCanceled([draft_scale] { draft_scale = std::nullopt; })
+        .With(Semantics{.label = l10n::ui_font_scale, .identifier = "ui-font-slider"}),
+    Divider(),
+    AppearancePage(theme, UseViewportClass() != ViewportClass::Expanded || settings.ui_font_percent > 115,
+        settings.theme, ResolveTheme(system_theme, UseSystemThemeBrightness()), store),
+  }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+[[huxerui::composable]]
+View SettingsEditor() {
+  const auto store = UseService<SettingsStore>();
+  return EditorPage(UseTheme(), UseViewportClass() == ViewportClass::Compact, store->Get().editor, store);
+}
+
+[[huxerui::composable]]
+View SettingsSyntax() {
+  return SyntaxPage(UseTheme(), UseService<SettingsStore>());
+}
+
+[[huxerui::composable]]
+View SettingsDialog(DialogContext context, std::vector<NavigationPage> extra_pages, std::string initial_page) {
   const auto& theme = UseTheme();
   const auto store = UseService<SettingsStore>();
-  const auto page = UseState(std::size_t{0});
-  const auto& settings = store->Get();
-  const bool compact = UseViewportClass() == ViewportClass::Compact;
-  auto tabs_style = UseEnvironment<TabsStyle>();
-  tabs_style.label_style = TextStyle{
-      Font::FromFamily(theme.typography.family, theme.typography.label_large).WithWeight(FontWeight::Medium),
-      theme.colors.on_surface_variant};
-  tabs_style.selected_label = theme.colors.primary;
-  tabs_style.indicator = theme.colors.primary;
-  tabs_style.indicator_sizing = TabIndicatorSizing::Content;
-  tabs_style.divider_color = theme.colors.outline;
-  tabs_style.divider_height = 1.0F;
-  tabs_style.minimum_height = 44.0F;
-  tabs_style.expand_items = compact;
-  std::vector<StringVariant> pages{l10n::appearance, l10n::editor};
-  if (!IsMobilePlatform()) {
-    pages.emplace_back(l10n::keyboard);
-  }
-  const auto navigation = ProvideEnvironment(std::move(tabs_style), Tabs(std::move(pages), page)
-      .OnChanged([page](std::size_t next) { page = next; }));
-  View content;
-  switch (static_cast<SettingsPage>(page.Get())) {
-  case SettingsPage::Appearance:
-    content = AppearancePage(theme, compact, settings.theme, ResolveTheme(system_theme, UseSystemThemeBrightness()),
-                             store);
-    break;
-  case SettingsPage::Editor:
-    content = EditorPage(theme, compact, settings.editor, store);
-    break;
-  case SettingsPage::Keyboard:
-    content = KeyboardSettings();
-    break;
-  }
-  View error;
+  std::vector<NavigationPage> pages{
+    {"appearance-options", l10n::appearance, {l10n::light, l10n::dark, l10n::follow_system, l10n::ui_font_scale, "theme"},
+      [](DialogContext) { return SettingsAppearance(); }},
+    {"editor-options", l10n::editor, {l10n::text_size, l10n::reading_width, l10n::code_font},
+      [](DialogContext) { return SettingsEditor(); }},
+    {"syntax-options", l10n::syntax_rules, {l10n::syntax_import, "SweetLine", "highlight"},
+      [](DialogContext) { return SettingsSyntax(); }},
+  };
+  if (!IsMobilePlatform()) pages.push_back({"keyboard-shortcuts", l10n::keyboard, {"shortcuts", l10n::editor},
+      [](DialogContext) { return KeyboardSettings(); }});
+  for (auto& page : extra_pages) pages.push_back(std::move(page));
+  View footer = Text(l10n::navigation_live_settings, TextRole::Label).With(Foreground(theme.colors.on_surface_variant));
   if (store->SaveFailed()) {
-    error = Row {
-      Text(l10n::settings_save_failed, TextRole::Label).With(Grow(), Foreground(theme.colors.error),
-          Semantics{.live_region = SemanticLiveRegion::Polite}),
-      Button(l10n::retry).OnClick([store] { store->Set(store->Get()); }),
-    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center));
+    footer = Row{Text(l10n::settings_save_failed).With(Grow(), Foreground(theme.colors.error)),
+        Button(l10n::retry).OnClick([store] { store->Set(store->Get()); })}.With(Spacing(8.0F));
   }
-  const auto header = Column {
-    Row {
-      Text(l10n::settings, TextRole::Title).Style(TextStyle{
-          Font::FromFamily(theme.typography.family, 22.0F).WithWeight(FontWeight::SemiBold), theme.colors.on_surface})
-          .With(Grow(), Semantics{.role = SemanticRole::Heading, .heading_level = 1}),
-      Button(l10n::done).OnClick([context] { context.Dismiss(); })
-          .With(DialogActionFrame(), Semantics{.identifier = "settings-done"}),
-    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
-    navigation,
-  }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
-  const auto body = ScrollView(Column {
-    error,
-    content,
-  }.With(Padding(EdgeInsets{.right = 5.0F, .bottom = 4.0F}), Spacing(10.0F),
-         CrossAlign(CrossAxisAlignment::Stretch)))
-      .With(Frame{.max_height = compact ? 550.0F : 430.0F}, ScrollBar(),
-            Semantics{.identifier = page_ids[page.Get()]}).Key(page_ids[page.Get()]);
-  return ScrollableDialogPanel(header, body, {}, theme, compact ? 366.0F : 662.0F)
-      .With(Semantics{.label = l10n::settings, .identifier = "settings-dialog"})
-      .Key("settings-dialog");
+  return NavigationDialog(context, l10n::settings, std::move(pages), std::move(initial_page), std::move(footer))
+      .With(Semantics{.label = l10n::settings, .identifier = "settings-dialog"}).Key("settings-dialog");
 }
 
 } // namespace folio

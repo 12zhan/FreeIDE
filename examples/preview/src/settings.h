@@ -10,6 +10,7 @@
 #include <huxerui/state.h>
 
 #include "appearance.h"
+#include "navigation_dialog.h"
 #include "shortcuts.h"
 
 namespace huxerui {
@@ -18,6 +19,9 @@ class DialogContext;
 
 namespace folio {
 
+inline constexpr int ui_font_percent_min = 85;
+inline constexpr int ui_font_percent_max = 150;
+inline constexpr int ui_font_percent_step = 5;
 inline constexpr std::array editor_text_sizes{14, 16, 19};
 inline constexpr std::array editor_reading_widths{560, 684, 920};
 
@@ -38,6 +42,7 @@ huxerui::FontFamily CodeFontFamily(const EditorSettings& settings);
 /// Application preferences shared across windows, independent of documents and editor history.
 struct FolioSettings {
   std::string theme{"parchment"};
+  int ui_font_percent = 100;
   EditorSettings editor;
   ShortcutOverrides shortcuts;
 
@@ -79,6 +84,7 @@ private:
 #endif
 };
 
-huxerui::View SettingsDialog(huxerui::DialogContext context);
+huxerui::View SettingsDialog(huxerui::DialogContext context, std::vector<NavigationPage> extra_pages = {},
+                             std::string initial_page = "appearance-options");
 
 } // namespace folio

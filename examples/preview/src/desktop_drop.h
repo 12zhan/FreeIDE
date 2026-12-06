@@ -1,20 +1,36 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
+#include <optional>
 #include <vector>
 
 #include <huxerui/file.h>
+#include <huxerui/geometry.h>
 #include <huxerui/window.h>
 
 namespace folio {
 
-#if defined(_WIN32)
-// Replaces the HuxerUI 0.5 Windows file-only receiver so Explorer can also drop directories.
-// The returned cleanup must run on the owning window thread.
-std::function<void()> InstallWindowsDrop(huxerui::WindowHandle window,
-                                        std::function<void(std::vector<huxerui::File>)> receive);
+enum class DesktopDropKind { File, Folder, Mixed };
 
-// Checks whether the current process can modify this path without creating or truncating it.
+struct DesktopDropPreview {
+  huxerui::Point point;
+  DesktopDropKind kind;
+  std::size_t count;
+  bool operator==(const DesktopDropPreview&) const = default;
+};
+
+struct DesktopDropCallbacks {
+  std::function<bool(const DesktopDropPreview&)> hover;
+  std::function<void()> leave;
+  std::function<bool(huxerui::Point, std::vector<huxerui::File>)> drop;
+  // Return nullopt for an unrelated marker, false for a rejected location, or true for an accepted location.
+  std::function<std::optional<bool>(huxerui::Point)> tab_hover{};
+  std::function<bool(huxerui::Point)> tab_drop{};
+};
+
+#if defined(_WIN32)
+std::function<void()> InstallWindowsDrop(huxerui::WindowHandle window, DesktopDropCallbacks callbacks);
 bool WindowsDropCanWrite(const huxerui::File& file, huxerui::FileType type);
 #endif
 

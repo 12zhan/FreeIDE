@@ -13,6 +13,10 @@ abstract class StageHuxerUIAssets extends DefaultTask {
     @PathSensitive(PathSensitivity.RELATIVE)
     abstract ConfigurableFileCollection getPackageDirectories()
 
+    @InputFile
+    @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getPluginKitLicense()
+
     @OutputDirectory
     abstract DirectoryProperty getOutputDirectory()
 
@@ -27,6 +31,10 @@ abstract class StageHuxerUIAssets extends DefaultTask {
         }
         fileSystemOperations.sync {
             from resourcePackage
+            from(pluginKitLicense) {
+                rename { "LICENSE-Lib-PluginKit.txt" }
+                into "licenses"
+            }
             into outputDirectory
         }
     }
@@ -35,6 +43,11 @@ abstract class StageHuxerUIAssets extends DefaultTask {
 def huxeruiProperty = { String name -> providers.gradleProperty(name).get() }
 def huxeruiHome = rootProject.gradle.ext.huxeruiHome
 def huxeruiLibraries = rootProject.gradle.ext.huxeruiLibraries
+def pluginKit = huxeruiLibraries.find { it.target == "HuxerUI::PluginKit" }
+if (pluginKit == null) {
+    throw new GradleException("Run 'huxerui build android' to regenerate the library graph with Lib-PluginKit")
+}
+def pluginKitLicense = project(pluginKit.projectPath).file("../../LICENSE")
 def huxeruiCompileSdk = huxeruiProperty("huxeruiCompileSdk").toInteger()
 def huxeruiMinSdk = huxeruiProperty("huxeruiMinSdk").toInteger()
 def huxeruiTargetSdk = huxeruiProperty("huxeruiTargetSdk").toInteger()
@@ -97,6 +110,10 @@ android {
     externalNativeBuild {
         cmake {
             path = file("../../../CMakeLists.txt")
+            def requestedVersion = providers.gradleProperty("huxeruiCmakeVersion").orNull
+            if (requestedVersion != null) {
+                version = requestedVersion
+            }
         }
     }
 
@@ -145,8 +162,10 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
                 if (libraryName == "huxerui") {
                     throw new GradleException("HuxerUI application library must not use the framework name huxerui")
                 }
-                if (!new File(abiDirectory, fileName).isFile()) {
-                    throw new GradleException("HuxerUI application library is missing for ${abiDirectory.name}: ${fileName}")
+                [fileName, "libhpk_runtime.so", "libhpk_android.so", "libc++_shared.so"].each { requiredLibrary ->
+                    if (!new File(abiDirectory, requiredLibrary).isFile()) {
+                        throw new GradleException("Native library is missing for ${abiDirectory.name}: ${requiredLibrary}")
+                    }
                 }
                 return [target: plan.target, library: libraryName]
             }.unique()
@@ -164,6 +183,7 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     })
 
     def stageAssets = tasks.register("stageHuxerUI${variant.name.capitalize()}Assets", StageHuxerUIAssets) {
+        it.pluginKitLicense.set(pluginKitLicense)
         packageDirectories.from(packagedAbis.map { directories ->
             directories.collect { new File(resourceRoot, "${it.name}/package") }
         })

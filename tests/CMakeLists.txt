@@ -12,6 +12,7 @@ if (TARGET HuxerUI::testing)
         ../examples/preview/src/appearance.cpp
         ../examples/preview/src/labels.cpp
         ../examples/preview/src/settings.cpp
+        ../examples/preview/src/navigation_dialog.cpp
         ../examples/preview/src/shortcut_settings.cpp
         ../examples/preview/src/shortcuts.cpp)
     huxerui_enable_codegen(folio_appearance_tests)
@@ -41,7 +42,8 @@ if (TARGET HuxerUI::testing)
     elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(PkgConfig REQUIRED)
         pkg_check_modules(FOLIO_GIO REQUIRED IMPORTED_TARGET gio-2.0)
-        target_link_libraries(folio_command_palette_tests PRIVATE PkgConfig::FOLIO_GIO)
+        pkg_check_modules(FOLIO_GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.14)
+        target_link_libraries(folio_command_palette_tests PRIVATE PkgConfig::FOLIO_GIO PkgConfig::FOLIO_GTK4)
     endif ()
     get_property(folio_resources TARGET folio_command_palette_tests PROPERTY HUXERUI_RESOURCE_PACKAGE)
     add_test(NAME folio.command_palette COMMAND folio_command_palette_tests "${folio_resources}")

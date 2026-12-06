@@ -74,7 +74,7 @@ View SettingsLauncher() {
   const auto dialog = UseDialog();
   const bool dark = UseTheme().brightness == ThemeBrightness::Dark;
   return Column {
-    Button("Open settings").OnClick([dialog] { dialog.Show(SettingsDialog); }),
+    Button("Open settings").OnClick([dialog] { dialog.Show(SettingsDialog, std::vector<NavigationPage>{}, std::string("appearance-options")); }),
     Text(dark ? "Dark workbench" : "Light workbench"),
   };
 }
@@ -82,7 +82,34 @@ View SettingsLauncher() {
 View SettingsFixture() {
   const auto& settings = UseService<SettingsStore>()->Get();
   const auto brightness = settings.theme == system_theme ? UseSystemThemeBrightness() : ThemeBrightness::Light;
-  return Theme(FolioTheme(ResolveTheme(settings.theme, brightness)), SettingsLauncher());
+  return Theme(FolioTheme(ResolveTheme(settings.theme, brightness), settings.ui_font_percent), SettingsLauncher());
+}
+
+void UiFontScaleFlow(const File& directory, const std::shared_ptr<PlatformResources>& resources) {
+  std::shared_ptr<SettingsStore> store;
+  const Application app(SettingsFixture, {.show_debug_overlay = false,
+      .application_hooks = {[&](ApplicationContext& context) {
+        store = std::make_shared<SettingsStore>(directory);
+        context.Provide(store);
+      }}});
+  UiTest ui(app, {.viewport = {900, 640}, .resource_provider = resources});
+  const auto launcher = ui.Find(UiSelector::Text("Open settings"));
+  const auto initial_width = launcher.One().bounds.width;
+  launcher.Tap();
+  ui.Pump(300ms);
+  const auto scale = ui.FindSemantics(UiSemanticSelector::Identifier("ui-font-slider"));
+  scale.PerformSemanticAction({SemanticActionKind::SetValue, 150.0});
+  ui.Pump(300ms);
+  Check(store->Get().ui_font_percent == 150 && store->Get().editor.text_size == 16,
+        "UI scaling changes the shared setting independently of editor text size");
+  ui.Find(UiSelector::Text("Done")).Tap();
+  ui.Pump(300ms);
+  Check(launcher.One().bounds.width > initial_width, "Workbench text scales immediately");
+#if !defined(__EMSCRIPTEN__)
+  const auto saved = directory.Child("settings.cfg").ReadString();
+  Check(saved.Succeeded() && saved.Value().find("ui_font_percent=150\n") != std::string::npos,
+        "UI font scale is saved to disk");
+#endif
 }
 
 void SettingsFlow(Size viewport, std::optional<File> directory, bool compact,
@@ -114,9 +141,9 @@ void SettingsFlow(Size viewport, std::optional<File> directory, bool compact,
     const auto option = ui.FindSemantics(UiSemanticSelector::Identifier("theme-" + std::string(preset.id))).One();
     Check(option.role == SemanticRole::RadioButton && option.label == preset.name, "A theme has an accessible label");
   }
-  ui.Find(UiSelector::Key("theme-porcelain")).Tap();
+  scroll.ScrollUntil(UiSelector::Key("theme-porcelain"), {.step = {0.0F, 60.0F}}).Tap();
   Check(checked("theme-porcelain") && !checked("theme-system"), "Theme choice updates while the dialog is open");
-  ui.Find(UiSelector::Key("theme-system")).Tap();
+  scroll.ScrollUntil(UiSelector::Key("theme-system"), {.step = {0.0F, -60.0F}}).Tap();
   Check(checked("theme-system"), "Follow system can be restored");
   scroll.ScrollUntil(UiSelector::Key("theme-ember"), {.step = {0.0F, 80.0F}}).Tap();
   Check(checked("theme-ember"), "Dark preset is selectable");
@@ -131,6 +158,11 @@ void SettingsFlow(Size viewport, std::optional<File> directory, bool compact,
   Check(checked("text-size-2"), "Document text size is selectable");
   editor_options.ScrollUntil(UiSelector::Key("reading-width-2")).Tap();
   Check(checked("reading-width-2"), "Reading width is selectable");
+  const auto search = ui.FindSemantics(UiSemanticSelector::Identifier("navigation-search"));
+  ui.TapAt(Center(search.One().bounds));
+  ui.Find(UiSelector::Key("navigation-search-field")).EnterText("Keyboard");
+  ui.Pump();
+  Check(!ui.Find(UiSelector::Key("nav-appearance-options")).Exists(), "Settings search filters the navigation list");
   select_page("Keyboard");
   Check(ui.Find(UiSelector::Key("keyboard-shortcuts")).Exists() &&
             ui.Find(UiSelector::Text("Find in document")).Exists(),
@@ -289,27 +321,33 @@ void ShortcutSettingsFlow(const File& directory, bool restore, const std::shared
       }},
   });
   UiTest ui(app, {.viewport = {360.0F, 630.0F}, .resource_provider = resources});
+  const UiPointerOptions mouse{.device_kind = PointerDeviceKind::Mouse};
   const auto by_id = [&](const char* id) { return ui.FindSemantics(UiSemanticSelector::Identifier(id)); };
-  const auto tap = [&](const char* id) { ui.TapAt(Center(by_id(id).One().bounds)); };
-  ui.Find(UiSelector::Text("Open settings")).Tap();
+  const auto tap = [&](const char* id) { ui.TapAt(Center(by_id(id).One().bounds), mouse); };
+  ui.Find(UiSelector::Text("Open settings")).Tap(mouse);
   ui.Pump(300ms);
   const auto tab = ui.FindSemantics(UiSemanticSelector::AllOf(
       UiSemanticSelector::Role(SemanticRole::Tab), UiSemanticSelector::Label("Keyboard"))).One();
-  ui.TapAt(Center(tab.bounds));
+  ui.TapAt(Center(tab.bounds), mouse);
   const auto list = ui.Find(UiSelector::Key("keyboard-shortcuts"));
   const auto edit = [&](const char* id) {
-    list.ScrollUntil(UiSelector::Key(id), {.step = {0.0F, 60.0F}}).Tap();
+    const auto target = ui.Find(UiSelector::Key(id));
+    const float direction = target.One().bounds.y < list.One().bounds.y ? -60.0F : 60.0F;
+    list.ScrollUntil(UiSelector::Key(id), {.step = {0.0F, direction}}).Tap(mouse);
     ui.Pump(300ms);
     Check(by_id("shortcut-dialog").Exists(), std::string("The shortcut editor opens for ") + id);
     Check(!ui.ActiveTextInput(), "The recorder does not open a text input session");
   };
-  const auto wait_for_recorder_exit = [&] {
-    ui.PumpUntil([&] { return !ui.Find(UiSelector::Key("shortcut-capture")).Exists(); });
+  const auto wait_for_recorder_exit = [&](const char* message) {
+    try {
+      ui.PumpUntil([&] { return !ui.Find(UiSelector::Key("shortcut-capture")).Exists(); });
+    } catch (const UiTestFailure&) {
+      throw std::runtime_error(message);
+    }
   };
   const auto apply = [&] {
     tap("shortcut-apply");
-    wait_for_recorder_exit();
-    Check(!by_id("shortcut-dialog").Exists(), "Applying a shortcut dismisses the recorder");
+    wait_for_recorder_exit("A mouse click on the primary action dismisses the recorder");
   };
   if (!restore) {
     edit("shortcut-folio.find");
@@ -318,10 +356,15 @@ void ShortcutSettingsFlow(const File& directory, bool restore, const std::shared
           "The recorder starts focused and reports a reserved combination");
     ui.PressKey(Key::Y, {.control = true});
     Check(by_id("shortcut-conflict-editor.redo").Exists(), "Recording Ctrl+Y reports the specific conflicting alias");
-    ui.PressKey(Key::Escape);
-    wait_for_recorder_exit();
+    const auto cancel = UiSemanticSelector::AllOf(UiSemanticSelector::Role(SemanticRole::Button),
+                                                  UiSemanticSelector::Label("Cancel"));
+    ui.TapAt(Center(by_id("shortcut-dialog").Find(cancel).One().bounds), mouse);
+    wait_for_recorder_exit("A mouse click on Cancel dismisses the recorder");
     Check(!by_id("shortcut-dialog").Exists() && by_id("shortcut-folio.find").One().label != "Find in document, Ctrl + Y",
-          "Cancel leaves the shortcut unchanged");
+          "A mouse click on Cancel dismisses the recorder without changing the shortcut");
+    edit("shortcut-folio.find");
+    ui.PressKey(Key::Escape);
+    wait_for_recorder_exit("Escape still dismisses the recorder");
     edit("shortcut-folio.find");
     ui.PressKey(Key::Y, {.control = true});
     apply();
@@ -338,14 +381,14 @@ void ShortcutSettingsFlow(const File& directory, bool restore, const std::shared
           "The conflicting owner loses its last shortcut");
     edit("shortcut-folio.find");
     tap("shortcut-restore");
-    wait_for_recorder_exit();
+    wait_for_recorder_exit("Restoring the default dismisses the recorder");
     Check(!by_id("shortcut-dialog").Exists() && by_id("shortcut-folio.find").One().label != "Find in document, Unassigned",
           "An uncontested reset restores the single command immediately");
     edit("shortcut-folio.find");
     tap("shortcut-clear");
-    wait_for_recorder_exit();
+    wait_for_recorder_exit("Clearing the shortcut dismisses the recorder");
     Check(by_id("shortcut-folio.find").One().label == "Find in document, Unassigned", "Clear removes every alias");
-    list.ScrollUntil(UiSelector::Key("shortcuts-restore-all"), {.step = {0.0F, -60.0F}}).Tap();
+    list.ScrollUntil(UiSelector::Key("shortcuts-restore-all"), {.step = {0.0F, -60.0F}}).Tap(mouse);
     ui.Pump(300ms);
     tap("shortcuts-restore-confirm");
     ui.Pump(300ms);
@@ -459,6 +502,7 @@ int main(int argc, char** argv) {
               legacy.Child("appearance.cfg").WriteString("theme=lilac\ntext_size=14\nreading_width=560\n"),
           "Write legacy preferences");
     CheckLoaded(legacy, {.theme = "lilac", .editor = {.text_size = 14, .reading_width = 560}});
+    UiFontScaleFlow(directory.Child("ui-font"), resources);
     SettingsFlow({1060.0F, 500.0F}, std::nullopt, false, resources);
     SettingsFlow({360.0F, 600.0F}, directory, true, resources);
     CheckLoaded(directory, {.theme = "ember", .editor = {.text_size = 19, .reading_width = 920}});

@@ -14,13 +14,31 @@ namespace folio {
 namespace {
 
 using huxerui::File;
-using ReceivePaths = std::function<void(std::vector<File>)>;
+DesktopDropKind DescribePaths(const std::vector<File>& paths) {
+  bool has_file = false;
+  bool has_folder = false;
+  for (const auto& file : paths) {
+    const auto path = file.Path();
+    const std::filesystem::path native(std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size()));
+    const auto attributes = GetFileAttributesW(native.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) has_folder = true;
+    else has_file = true;
+    if (has_file && has_folder) return DesktopDropKind::Mixed;
+  }
+  return has_folder ? DesktopDropKind::Folder : DesktopDropKind::File;
+}
 
 FORMATETC ExplorerPaths() { return {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}; }
 
 bool OffersPaths(IDataObject* source) {
   auto format = ExplorerPaths();
   return source && SUCCEEDED(source->QueryGetData(&format));
+}
+
+bool OffersApplicationDrag(IDataObject* source) {
+  static const auto marker = RegisterClipboardFormatW(L"HuxerUI.ApplicationDrag");
+  FORMATETC format{static_cast<CLIPFORMAT>(marker), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+  return marker && source && source->QueryGetData(&format) == S_OK;
 }
 
 std::vector<File> ReadPaths(IDataObject* source) {
@@ -50,7 +68,8 @@ std::vector<File> ReadPaths(IDataObject* source) {
 
 class ExplorerDropTarget final : public IDropTarget {
  public:
-  explicit ExplorerDropTarget(ReceivePaths receive) : receive_(std::move(receive)) {}
+  ExplorerDropTarget(HWND window, DesktopDropCallbacks callbacks)
+      : window_(window), callbacks_(std::move(callbacks)) {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override {
     if (!result) return E_POINTER;
@@ -67,51 +86,113 @@ class ExplorerDropTarget final : public IDropTarget {
     return remaining;
   }
 
-  HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* source, DWORD, POINTL, DWORD* effect) override {
-    offered_ = OffersPaths(source);
-    return DragOver(0, {}, effect);
-  }
-  HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* effect) override {
+  HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* source, DWORD keys, POINTL point, DWORD* effect) override {
     if (!effect) return E_POINTER;
-    *effect = offered_ ? *effect & DROPEFFECT_COPY : DROPEFFECT_NONE;
+    if (count_ || hovering_tab_) ClearFeedback();
+    count_ = 0;
+    application_drag_offered_ = false;
+    try {
+      application_drag_offered_ = callbacks_.tab_hover && callbacks_.tab_drop && OffersApplicationDrag(source);
+      if (OffersPaths(source)) {
+        const auto paths = ReadPaths(source);
+        kind_ = DescribePaths(paths);
+        count_ = paths.size();
+      }
+    } catch (...) {}
+    return DragOver(keys, point, effect);
+  }
+  HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL point, DWORD* effect) override {
+    if (!effect) return E_POINTER;
+    const bool copy = (*effect & DROPEFFECT_COPY) != 0;
+    *effect = DROPEFFECT_NONE;
+    try {
+      if (const auto position = copy ? Position(point) : std::nullopt) {
+        if (application_drag_offered_) {
+          if (const auto accepted = callbacks_.tab_hover(*position)) {
+            hovering_tab_ = true;
+            if (*accepted) *effect = DROPEFFECT_COPY;
+            return S_OK;
+          }
+        }
+        if (count_) {
+          if (hovering_tab_) ClearFeedback();
+          if (callbacks_.hover({*position, kind_, count_})) *effect = DROPEFFECT_COPY;
+          return S_OK;
+        }
+      }
+    } catch (...) {}
+    ClearFeedback();
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE DragLeave() override {
-    offered_ = false;
+    application_drag_offered_ = false;
+    count_ = 0;
+    ClearFeedback();
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE Drop(IDataObject* source, DWORD, POINTL, DWORD* effect) override {
+  HRESULT STDMETHODCALLTYPE Drop(IDataObject* source, DWORD, POINTL point, DWORD* effect) override {
     if (!effect) return E_POINTER;
-    const bool accept = std::exchange(offered_, false) && (*effect & DROPEFFECT_COPY);
+    const bool copy = (*effect & DROPEFFECT_COPY) != 0;
     *effect = DROPEFFECT_NONE;
-    if (accept) {
+    bool drop_paths = std::exchange(count_, 0) != 0;
+    const bool application_drag_offered = std::exchange(application_drag_offered_, false);
+    const auto position = copy ? Position(point) : std::nullopt;
+    if (position && application_drag_offered) {
       try {
-        auto files = ReadPaths(source);
-        if (!files.empty()) {
-          receive_(std::move(files));
-          *effect = DROPEFFECT_COPY;
+        // The marker is public. Recheck the application's current drag and the release position.
+        if (OffersApplicationDrag(source)) {
+          if (const auto accepted = callbacks_.tab_hover(*position)) {
+            drop_paths = false;
+            if (*accepted && callbacks_.tab_drop(*position)) *effect = DROPEFFECT_COPY;
+          }
         }
       } catch (...) {
-        // No C++ exception may cross the OLE callback boundary.
+        drop_paths = false;
       }
+    }
+    ClearFeedback();
+    if (position && drop_paths) {
+      try {
+        auto files = ReadPaths(source);
+        if (!files.empty() && callbacks_.drop(*position, std::move(files))) *effect = DROPEFFECT_COPY;
+      } catch (...) {}
     }
     return S_OK;
   }
 
  private:
-  ReceivePaths receive_;
+  void ClearFeedback() noexcept {
+    hovering_tab_ = false;
+    try { callbacks_.leave(); } catch (...) {}
+  }
+
+  std::optional<huxerui::Point> Position(POINTL screen) const {
+    POINT client{screen.x, screen.y};
+    if (!ScreenToClient(window_, &client)) return {};
+    using GetDpi = UINT (WINAPI*)(HWND);
+    static const auto get_dpi = reinterpret_cast<GetDpi>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    const auto dpi = get_dpi ? get_dpi(window_) : 96U;
+    const float scale = dpi ? 96.0F / dpi : 1.0F;
+    return huxerui::Point{client.x * scale, client.y * scale};
+  }
+
+  HWND window_;
+  DesktopDropCallbacks callbacks_;
   ULONG refs_ = 1;
-  bool offered_ = false;
+  std::size_t count_ = 0;
+  DesktopDropKind kind_ = DesktopDropKind::File;
+  bool application_drag_offered_ = false;
+  bool hovering_tab_ = false;
 };
 
 } // namespace
 
-std::function<void()> InstallWindowsDrop(huxerui::WindowHandle window, ReceivePaths receive) {
+std::function<void()> InstallWindowsDrop(huxerui::WindowHandle window, DesktopDropCallbacks callbacks) {
   const auto hwnd = huxerui::windows::GetPlatformWindow(window);
   if (!hwnd) return {};
   // The SDK registers its own IDropTarget before mounting the application. That receiver
   // rejects batches containing a directory. Windows allows one OLE target per HWND.
-  auto target = std::shared_ptr<ExplorerDropTarget>(new ExplorerDropTarget(std::move(receive)),
+  auto target = std::shared_ptr<ExplorerDropTarget>(new ExplorerDropTarget(hwnd, std::move(callbacks)),
                                                    [](auto* object) { object->Release(); });
   std::function<void()> cleanup = [hwnd] { if (IsWindow(hwnd)) RevokeDragDrop(hwnd); };
   auto result = RegisterDragDrop(hwnd, target.get());

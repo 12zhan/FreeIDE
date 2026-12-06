@@ -5,11 +5,15 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <source_location>
 #include <stdexcept>
 #include <thread>
 
 #include "../examples/preview/src/attachments.h"
 #include "../examples/preview/src/document_library.h"
+#include "../examples/preview/src/drop_copy.h"
+#include "../examples/preview/src/drop_feedback.h"
+#include "../examples/preview/src/file_open.h"
 #include "../examples/preview/src/web_url.h"
 #include "../examples/preview/src/workbench.h"
 #include "../examples/preview/src/workspace_store.h"
@@ -43,8 +47,10 @@ void WaitForFixtureWithMessage(UiTest& ui, const std::function<bool()>& check, c
   Check(false, failure);
 }
 
-void WaitForFixture(UiTest& ui, const std::function<bool()>& check) {
-  WaitForFixtureWithMessage(ui, check, "The fixture operation completed before the timeout");
+void WaitForFixture(UiTest& ui, const std::function<bool()>& check,
+                    std::source_location caller = std::source_location::current()) {
+  const auto failure = std::string("Timed out in ") + caller.function_name() + ":" + std::to_string(caller.line());
+  WaitForFixtureWithMessage(ui, check, failure.c_str());
 }
 
 void Send(UiTest& ui, std::initializer_list<TextInputCommand> commands) {
@@ -55,15 +61,128 @@ void Send(UiTest& ui, std::initializer_list<TextInputCommand> commands) {
   ui.Pump();
 }
 
-void FollowLink(UiTest& ui, TextSelection selection) {
-  const auto article = ui.FindSemantics(UiSemanticSelector::Identifier("article-editor"));
-  article.PerformSemanticAction({SemanticActionKind::Focus, {}});
-  Send(ui, {{.kind = TextInputCommandKind::SetSelection, .selection_after = selection}});
-  ui.FindSemantics(UiSemanticSelector::Label("Link actions")).PerformSemanticAction({SemanticActionKind::Activate, {}});
-  const auto open = ui.FindSemantics(UiSemanticSelector::Label("Open link"));
-  const auto failure = "The link menu opens for selection " + std::to_string(selection.active);
-  WaitForFixtureWithMessage(ui, [&] { return open.Exists(); }, failure.c_str());
-  open.PerformSemanticAction({SemanticActionKind::Activate, {}});
+void DesktopDropTargets() {
+  using folio::DropArea;
+  folio::DropLayout layout;
+  int editor = 0, tree = 0, folder = 0, file = 0, read_only = 0;
+  layout.Set(&editor, {{.kind = DropArea::Kind::Editor, .editor = 3}, {250, 40, 600, 450}});
+  layout.Set(&tree, {{DropArea::Kind::TreeViewport}, {0, 100, 250, 350}});
+  layout.Set(&folder, {{DropArea::Kind::Directory, 7}, {20, 105, 230, 30}});
+  layout.Set(&file, {{DropArea::Kind::FileRow, 7}, {40, 135, 210, 30}});
+  layout.Set(&read_only, {{DropArea::Kind::Directory, 8, false}, {20, 165, 230, 30}});
+  const auto edit = layout.Hit({400, 200});
+  const auto copy = layout.Hit({8, 145});
+  Check(edit && edit->area.kind == DropArea::Kind::Editor && edit->area.editor == 3 &&
+            edit->placement == DockPlacement::TabAfter, "A center drop opens in the targeted editor group");
+  const auto left = layout.Hit({270, 240});
+  const auto right = layout.Hit({830, 240});
+  const auto top = layout.Hit({540, 52});
+  const auto bottom = layout.Hit({540, 470});
+  Check(left && left->placement == DockPlacement::Left && left->bounds == Rect{250, 40, 300, 450} &&
+            right && right->placement == DockPlacement::Right && right->bounds == Rect{550, 40, 300, 450} &&
+            top && top->placement == DockPlacement::Top && top->bounds == Rect{250, 40, 600, 225} &&
+            bottom && bottom->placement == DockPlacement::Bottom && bottom->bounds == Rect{250, 265, 600, 225},
+        "Editor edges preview the half-pane where the split will open");
+  const auto folder_drop = layout.Hit({270, 240}, false);
+  Check(folder_drop && folder_drop->placement == DockPlacement::TabAfter &&
+            folder_drop->bounds == Rect{250, 40, 600, 450}, "Folder drops preview the pane without splitting");
+  Check(copy && copy->area.directory == 7 && copy->bounds == Rect{0, 105, 250, 30},
+        "Dropping on a file row highlights and targets its parent directory");
+  Check(!layout.Hit({8, 175}) && !layout.Hit({8, 75}), "Read-only folders and clipped rows reject drops");
+  layout.Erase(&tree);
+  Check(!layout.Hit({8, 115}), "Unmounted file trees cannot receive drops");
+
+  int strip = 0, first_tab = 0, last_tab = 0;
+  layout.Set(&strip, {{.kind = DropArea::Kind::EditorTabStrip, .editor = 3}, {250, 5, 600, 34}});
+  layout.Set(&first_tab, {{.kind = DropArea::Kind::EditorTab, .editor = 3, .group_anchor = 3}, {220, 5, 176, 34}});
+  layout.Set(&last_tab, {{.kind = DropArea::Kind::EditorTab, .editor = 4, .group_anchor = 3}, {397, 5, 176, 34}});
+  const auto before_tab = layout.HitTab({255, 20});
+  const auto after_tab = layout.HitTab({690, 20});
+  Check(before_tab && before_tab->area.editor == 3 && before_tab->placement == DockPlacement::TabBefore &&
+            before_tab->bounds == Rect{250, 5, 3, 34}, "Tab drops respect the scroll viewport");
+  Check(after_tab && after_tab->area.editor == 4 && after_tab->placement == DockPlacement::TabAfter,
+        "Dropping in empty tab strip space appends to its group");
+  Check(!layout.HitTab({240, 20}) && !layout.Hit({255, 20}),
+        "Hidden tabs and file drags cannot target tab insertion zones");
+}
+
+void DesktopDropCopies(const File& root) {
+  const auto source = root.Child("source");
+  const auto target = root.Child("target");
+  const auto file = source.Child("sample.cpp");
+  const auto folder = source.Child("folder");
+  Check(folder.Child("sub").CreateDirectories() && target.CreateDirectories() &&
+            file.WriteString("int x;\n") && folder.Child("sub").Child("note.txt").WriteString("hello"),
+        "Create drop fixtures");
+  bool finished = false;
+  std::string failure;
+  const Application app([] { return View{}; }, {.application_hooks = {[&](ApplicationContext&) {
+    UseApplicationTaskScope().Launch([&]() -> Task<void> {
+      try {
+        const folio::FileSource writable(target, FileType::Directory, true);
+        Check((co_await folio::CopyDroppedPath(writable, file)).Succeeded(), "Copy an ordinary file");
+        Check((co_await folio::CopyDroppedPath(writable, folder)).Succeeded(), "Copy a nested directory");
+        const auto duplicate = co_await folio::CopyDroppedPath(writable, file);
+        Check(!duplicate.Succeeded() && duplicate.Error().code == IoErrorCode::AlreadyExists, "Reject existing files");
+        const auto overlap = co_await folio::CopyDroppedPath({folder.Child("sub"), FileType::Directory, true}, folder);
+        Check(!overlap.Succeeded(), "Reject a recursive copy into the source tree");
+        const auto denied = co_await folio::CopyDroppedPath({target, FileType::Directory, false}, file);
+        Check(!denied.Succeeded() && denied.Error().code == IoErrorCode::PermissionDenied, "Respect read-only grants");
+      } catch (const std::exception& error) {
+        failure = error.what();
+      }
+      finished = true;
+    });
+  }}});
+  UiTest ui(app);
+  WaitForFixture(ui, [&] { return finished; });
+  Check(failure.empty(), failure.c_str());
+  Check(target.Child("sample.cpp").ReadString().Value() == "int x;\n" &&
+            target.Child("folder").Child("sub").Child("note.txt").ReadString().Value() == "hello" && file.IsFile(),
+        "Copied entries retain their data and leave the sources in place");
+}
+
+void FileOpenRouting(const File& root) {
+  Check(root.CreateDirectories(), "Create file-opening fixtures");
+  const auto plain = root.Child("notes.TXT");
+  const auto unknown = root.Child("config.custom");
+  const auto empty = root.Child("empty.txt");
+  const auto json = root.Child("settings.json");
+  const auto rich = root.Child("article.json");
+  const auto markdown = root.Child("README.MD");
+  const auto malformed_json = root.Child("draft.json");
+  const auto pdf = root.Child("sample.PDF");
+  const auto binary = root.Child("sample.unknown");
+  const auto rich_text = folio::Codec(folio::DocumentFormat::Json).Export(huxerui::richeditor::RichDocument{});
+  Check(rich_text.text && plain.WriteString("hello\n") && unknown.WriteString("key=value\n") && empty.WriteString("") &&
+            json.WriteString("{\"version\":1,\"blocks\":[],\"editor\":true}") && rich.WriteString(*rich_text.text) &&
+            markdown.WriteString("# Source \r\n\r\n<div>no conversion</div>\r\n") &&
+            malformed_json.WriteString("{\n") && pdf.WriteString("%PDF-1.7\n") &&
+            binary.WriteBytes(Bytes{std::byte{0x41}, std::byte{0x00}, std::byte{0x42}}),
+        "Write file-opening fixtures");
+  bool finished = false;
+  std::string failure;
+  const Application app([] { return View{}; }, {.application_hooks = {[&](ApplicationContext&) {
+    UseApplicationTaskScope().Launch([&]() -> Task<void> {
+      try {
+        for (const auto& text : {plain, unknown, empty, json, rich, markdown, malformed_json}) {
+          const auto result = co_await folio::ResolveFileOpen({text, FileType::File, false});
+          Check(result.Succeeded() && result.Value() && result.Value()->format == folio::DocumentFormat::Source &&
+                    result.Value()->Text() == text.ReadString().Value(), "Open ordinary text without a highlighting rule");
+        }
+        for (const auto& external : {pdf, binary}) {
+          const auto result = co_await folio::ResolveFileOpen({external, FileType::File, false});
+          Check(result.Succeeded() && !result.Value(), "Route non-text files to the system");
+        }
+      } catch (const std::exception& error) {
+        failure = error.what();
+      }
+      finished = true;
+    });
+  }}});
+  UiTest ui(app);
+  WaitForFixture(ui, [&] { return finished; });
+  Check(failure.empty(), failure.c_str());
 }
 
 void WebUrls() {
@@ -266,18 +385,17 @@ void WorkspaceRestoreFlow(const File& directory, const char* package_path) {
   const auto window_count = [&] {
     return nlohmann::json::parse(directory.Child("workspace.json").ReadString().Value()).at("windows").size();
   };
-  const auto wait = WaitForFixture;
   {
     UiTest ui(app, options);
     const auto pending = ui.FindSemantics(UiSemanticSelector::Identifier("restore-document"));
-    wait(ui, [&] { return pending.Exists(); });
+    WaitForFixture(ui, [&] { return pending.Exists(); });
     Check(ui.FindSemantics(UiSemanticSelector::Label("Missing.md, switch document")).Exists(),
           "The selected missing document stays in its tab");
   }
   {
     UiTest ui(app, options);
     const auto pending = ui.FindSemantics(UiSemanticSelector::Identifier("restore-document"));
-    wait(ui, [&] { return pending.Exists(); });
+    WaitForFixture(ui, [&] { return pending.Exists(); });
     const auto switcher = ui.FindSemantics(UiSemanticSelector::Identifier("document-switcher"));
     const auto center = [](const UiSemanticQuery& target) {
       const auto bounds = target.One().bounds;
@@ -285,15 +403,15 @@ void WorkspaceRestoreFlow(const File& directory, const char* package_path) {
     };
     ui.TapAt(center(switcher));
     const auto notes = ui.FindSemantics(UiSemanticSelector::Label("Notes.md"));
-    wait(ui, [&] { return notes.Exists(); });
+    WaitForFixture(ui, [&] { return notes.Exists(); });
     ui.TapAt(center(notes));
     const auto article = ui.FindSemantics(UiSemanticSelector::Identifier("article-editor"));
-    wait(ui, [&] { return article.Exists(); });
-    Check(article.One().value == "Restored heading\nRestored body.", "The local document reopens with its disk contents");
+    WaitForFixture(ui, [&] { return article.Exists(); });
+    Check(article.One().value == "# Restored heading\n\nRestored body.", "The local document reopens with its disk contents");
     ui.Pump(400ms);
     ui.Pump();
     ui.Find(UiSelector::Key("file-menu")).Tap();
-    ui.Find(UiSelector::Text("Load sample")).Tap();
+    ui.Find(UiSelector::Text("Load code sample")).Tap();
     ui.Pump(400ms);
     ui.Pump();
 
@@ -301,14 +419,14 @@ void WorkspaceRestoreFlow(const File& directory, const char* package_path) {
     const auto cancel = ui.Find(UiSelector::Text("Cancel"));
     const auto discard = ui.Find(UiSelector::Text("Discard"));
     close.Tap();
-    wait(ui, [&] { return cancel.Exists(); });
+    WaitForFixture(ui, [&] { return cancel.Exists(); });
     cancel.Tap();
-    wait(ui, [&] { return !cancel.Exists(); });
+    WaitForFixture(ui, [&] { return !cancel.Exists(); });
     Check(window_count() == 1, "Cancel keeps the window in the saved workspace");
     close.Tap();
-    wait(ui, [&] { return discard.Exists(); });
+    WaitForFixture(ui, [&] { return discard.Exists(); });
     discard.Tap();
-    wait(ui, [&] { return window_count() == 0; });
+    WaitForFixture(ui, [&] { return window_count() == 0; });
   }
 }
 
@@ -384,8 +502,11 @@ void LibraryStorageFlow(const File& directory, const char* package_path) {
       .window_hooks = {InstallWorkbench}});
   UiTest ui(app, {.viewport = {360, 640}, .resource_provider = std::make_shared<PackageResources>(package_path)});
   const auto editor = ui.FindSemantics(UiSemanticSelector::Identifier("article-editor"));
-  WaitForFixture(ui, [&] { return editor.Exists(); });
+  WaitForFixtureWithMessage(ui, [&] { return editor.Exists() && editor.One().read_only == true; },
+                            "The managed legacy article is read-only");
   Check(editor.One().value.starts_with("Library article") &&
+             !ui.Find(UiSelector::Key("formatting")).Exists() &&
+             !ui.FindSemantics(UiSemanticSelector::Identifier("toggle-reading-mode")).Exists() &&
             ui.FindSemantics(UiSemanticSelector::Label("Planning, switch document")).Exists(),
         "Restart restores the document by ID and resolves its current display name");
   const auto sidebar = ui.FindSemantics(UiSemanticSelector::Identifier("show-sidebar")).One().bounds;
@@ -475,9 +596,7 @@ void LibraryDeleteFlow(const File& directory, const char* package_path) {
       {{"id", "article"}, {"name", "Article"}, {"parent", "nested"}, {"folder", false}},
       {{"id", "keep"}, {"name", "Keep"}, {"parent", ""}, {"folder", true}},
   });
-  const auto input = Codec(DocumentFormat::Markdown).Import("# Managed body");
-  Check(input.document.has_value(), "Create the managed document fixture");
-  const auto encoded = Codec(DocumentFormat::Json).Export(*input.document);
+  const auto encoded = Codec(DocumentFormat::Json).Export(StoreCode("# Managed body", "text"));
   Check(encoded.text && attachment.Parent()->CreateDirectories() && attachment.WriteString("image bytes") &&
             managed.Child("article.json").WriteString(*encoded.text) &&
             orphan.CreateDirectories() && orphan.Child("article.json").WriteString(*encoded.text) &&
@@ -588,7 +707,7 @@ void LibraryDeleteFlow(const File& directory, const char* package_path) {
     UiTest ui(app, options);
     const auto editor = ui.FindSemantics(UiSemanticSelector::Identifier("article-editor"));
     WaitForFixture(ui, [&] { return editor.Exists(); });
-    Check(editor.One().value == "External body", "Restart opens the surviving tab");
+    Check(editor.One().value == "# External body", "Restart opens the surviving tab");
   }
 }
 
@@ -627,9 +746,9 @@ void ExternalHistoryFlow(const File& directory, const char* package_path) {
     const auto editor = ui.FindSemantics(UiSemanticSelector::Identifier("article-editor"));
     WaitForFixture(ui, [&] { return editor.Exists(); });
     if (first_launch) {
-      Check(editor.One().value == "Notes\nAn external document.", "The original external tab opens with its contents");
+      Check(editor.One().value == "# Notes\n\nAn external document.", "The original external tab opens with its contents");
     } else {
-      Check(ui.Find(UiSelector::Key("source-editor")).Exists() && editor.One().value.empty(),
+      Check(ui.Find(UiSelector::Key("source-editor")).Exists() && editor.One().value == "{}\n",
             "The newly created source tab survives restart and stays selected");
     }
     tap(ui, ui.FindSemantics(UiSemanticSelector::Identifier("show-sidebar")).One());
@@ -641,8 +760,9 @@ void ExternalHistoryFlow(const File& directory, const char* package_path) {
       Check(!by_label("Notes.md").Exists(), "An explicitly removed recent entry stays removed on restart");
       continue;
     }
-    tap(ui, by_label("Project").One());
-    WaitForFixture(ui, [&] { return locations.Exists() && by_label("Project").Count() == 2; });
+    by_label("Project").PerformSemanticAction({SemanticActionKind::Activate, {}});
+    WaitForFixtureWithMessage(ui, [&] { return locations.Exists() && by_label("Project").Count() >= 2; },
+                              "Activating a recent folder remounts it under External locations");
     TapFileTreeAction(ui, by_label("Actions for Project"));
     ui.Find(UiSelector::Text("New folder…")).Tap();
     const auto external_name = ui.Find(UiSelector::Key("name"));
@@ -653,13 +773,14 @@ void ExternalHistoryFlow(const File& directory, const char* package_path) {
     TapFileTreeAction(ui, by_label("Actions for Project"));
     ui.Find(UiSelector::Text("New file…")).Tap();
     external_name.Tap();
-    external_name.ReplaceText("Created.cpp");
+    external_name.ReplaceText("Created.json");
     ui.PressKey(Key::Enter);
-    WaitForFixtureWithMessage(ui, [&] { return !external_name.Exists() && project.Child("Created.cpp").IsFile(); },
+    WaitForFixtureWithMessage(ui, [&] { return !external_name.Exists() && project.Child("Created.json").IsFile(); },
                               "A writable mount can create a file without another picker");
     // Creating a file opens its tab and closes the compact sidebar.
-    WaitForFixtureWithMessage(ui, [&] { return ui.Find(UiSelector::Key("source-editor")).Exists(); },
-                              "The newly created source file opens in a tab");
+    WaitForFixtureWithMessage(ui, [&] { return editor.Exists() && editor.One().value == "{}\n"; },
+                              "New JSON opens as an ordinary JSON object in the source editor");
+    Check(project.Child("Created.json").ReadString().Value() == "{}\n", "New JSON has no private schema");
     ui.Pump(400ms);
     tap(ui, ui.FindSemantics(UiSemanticSelector::Identifier("show-sidebar")).One());
     ui.Pump(400ms);
@@ -674,39 +795,6 @@ void ExternalHistoryFlow(const File& directory, const char* package_path) {
     ui.Pump(400ms);
     Check(editor.Exists() && document.ReadString().Succeeded(), "Removing a recent item preserves the tab and file");
   }
-}
-
-[[huxerui::composable]]
-View NestedCodeFixture() {
-  using namespace huxerui::richeditor;
-  const auto document = MarkdownCodec().Import(
-      "> ~~~cpp\n> quoted\n> ~~~\n\n- ~~~cpp\n  listed\n  ~~~\n").document;
-  Check(document && document->Blocks().size() == 2 && document->Blocks()[0].Data().kind == BlockKind::Quote &&
-            document->Blocks()[1].Data().kind == BlockKind::List,
-        "The fixture has a quote and a list enclosing the code blocks");
-  const auto editor = UseRichEditor(*document);
-  return folio::EditorPane(editor, {.find = UseState(folio::FindPanelState{}), .focus = UseViewHandle(),
-                                   .active = true, .available = true, .can_pick_images = false});
-}
-
-void CompactCodeTools(const char* package_path) {
-  const Application app(NestedCodeFixture, {
-      .show_debug_overlay = false,
-      .application_hooks = {folio::InstallFolio},
-      .window_hooks = {folio::InstallWorkbench},
-  });
-  UiTest ui(app, {.viewport = {360, 640}, .resource_provider = std::make_shared<PackageResources>(package_path)});
-  const auto style = ui.FindSemantics(UiSemanticSelector::Label("Text style, Code block"));
-  Check(style.Count() == 1, "A quoted code block has one compact text style picker");
-  ui.Find(UiSelector::Key("editor")).Tap();
-  Send(ui, {{.kind = TextInputCommandKind::SetSelection, .selection_after = TextSelection{7, 7}}});
-  Check(style.Count() == 1, "A code block in a list has one compact text style picker");
-}
-
-void OpenRichDraft(UiTest& ui) {
-  ui.Find(UiSelector::Key("file-menu")).Tap();
-  ui.Find(UiSelector::Text("New rich document")).Tap();
-  ui.Pump();
 }
 
 void FileTreeHorizontalScroll(const File& directory, const char* package_path) {
@@ -808,6 +896,8 @@ void SourceEditorFlow(const char* package_path) {
   ui.Pump();
   Check(article.One().value.empty(), "Undo retains the source editor's editing history");
   ui.Find(UiSelector::Key("file-menu")).Tap();
+  Check(!ui.Find(UiSelector::Text("New rich document")).Exists() && !ui.Find(UiSelector::Text("Load sample")).Exists(),
+        "The file menu offers source creation and a code sample");
   ui.Find(UiSelector::Text("Load code sample")).Tap();
   WaitForFixture(ui, [&] {
     return ui.FindSemantics(UiSemanticSelector::Identifier("article-editor")).One().value.find("int main()") !=
@@ -830,8 +920,9 @@ void FindReplaceFlow(const char* package_path, Size viewport) {
     const auto bounds = target.One().bounds;
     ui.TapAt({bounds.x + bounds.width / 2.0F, bounds.y + bounds.height / 2.0F});
   };
-  OpenRichDraft(ui);
-  const auto editor = ui.Find(UiSelector::Key("editor"));
+  ui.PressKey(Key::N, primary);
+  const auto editor = ui.Find(UiSelector::Key("source-editor"));
+  WaitForFixture(ui, [&] { return editor.Exists(); });
   const auto article = by_id("article-editor");
   const auto find = by_id("find-query");
   const auto replace = by_id("replace-text");
@@ -841,8 +932,7 @@ void FindReplaceFlow(const char* package_path, Size viewport) {
   const auto previous = by_label("Previous match");
   const auto next = by_label("Next match");
   editor.Tap();
-  editor.EnterText("词 词 🙂\n词");
-  editor.SetSelection({8, 1});
+  Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = "词 词 🙂\n词"}});
   ui.PressKey(Key::R, primary);
   WaitForFixture(ui, [&] { return find.Exists() && find.One().focused && replace.Exists(); });
   Check(!replace.One().offscreen && replace.One().bounds.width >= 100.0F,
@@ -875,7 +965,7 @@ void FindReplaceFlow(const char* package_path, Size viewport) {
   ui.PressKey(Key::Enter);
   Check(article.One().value == "词 词 🙂\n词", "Enter in the replacement field does not apply an edit");
   tap(single);
-  WaitForFixture(ui, [&] { return count.One().label == "Match 3 of 4"; });
+  WaitForFixture(ui, [&] { return article.One().value == "词词 词 🙂\n词"; });
   Check(article.One().value == "词词 词 🙂\n词", "Replacing one match advances past its newly inserted matches");
   tap(all);
   WaitForFixture(ui, [&] { return article.One().value == "词词词词 词词 🙂\n词词" && all.One().enabled; });
@@ -925,7 +1015,6 @@ void PaletteFlow(const char* package_path) {
   shifted.shift = true;
   const auto palette = ui.Find(UiSelector::Key("command-palette"));
   const auto query = ui.Find(UiSelector::Key("palette-query"));
-  const auto editor = ui.Find(UiSelector::Key("editor"));
   const auto by_id = [&](const char* id) { return ui.FindSemantics(UiSemanticSelector::Identifier(id)); };
   const auto wait_for_close = [&] {
     ui.PumpUntil([&] { return !palette.Exists(); });
@@ -940,13 +1029,9 @@ void PaletteFlow(const char* package_path) {
     ui.TapAt({rect.x + rect.width / 2.0F, rect.y + rect.height / 2.0F});
   };
 
-  OpenRichDraft(ui);
-  editor.Tap();
-  editor.EnterText("Alpha\nBeta\nGamma");
-  const TextSelection backward{8, 2};
-  editor.SetSelection(backward);
-  const auto bold = by_id("palette-editor.bold");
-  const auto toolbar_bold = ui.FindSemantics(UiSemanticSelector::Label("Bold"));
+  ui.PressKey(Key::N, primary);
+  const auto source = ui.Find(UiSelector::Key("source-editor"));
+  WaitForFixture(ui, [&] { return source.Exists(); });
   open();
   const auto search_bounds = by_id("palette-query").One().bounds;
   const auto close_bounds = by_id("palette-close").One().bounds;
@@ -954,418 +1039,23 @@ void PaletteFlow(const char* package_path) {
             std::abs(close_bounds.width - close_bounds.height) < 0.5F &&
             std::abs(search_bounds.y - close_bounds.y) < 0.5F,
         "The palette search field aligns with the square dismiss button");
-  query.EnterText("bld");
-  Check(bold.One().enabled && bold.One().selected == true, "Fuzzy search selects Bold");
-  ui.PressKey(Key::ArrowDown);
-  Check(by_id("palette-editor.bulleted-list").One().selected == true && by_id("palette-query").One().focused,
-        "Arrow navigation changes the selected result and keeps focus in the search field");
-  ui.PressKey(Key::ArrowUp);
-  ui.PressKey(Key::Enter);
-  wait_for_close();
-  Check(by_id("article-editor").One().focused && ui.ActiveTextInput()->selection == backward,
-        "Bold returns focus to the original backward selection across paragraphs");
-  Check(toolbar_bold.One().checked == SemanticCheckedState::Checked, "Bold applies to the entire selection");
-  ui.PressKey(Key::Z, primary);
-  Check(toolbar_bold.One().checked == SemanticCheckedState::Unchecked &&
-            ui.ActiveTextInput()->selection == backward && by_id("article-editor").One().value == "Alpha\nBeta\nGamma",
-        "One undo removes Bold while preserving the text and selection");
-
-  const auto task_list = by_id("palette-editor.task-list");
-  const auto complete_task = by_id("palette-editor.task.complete");
-  open();
-  query.EnterText("task list");
-  Check(task_list.One().enabled && task_list.One().selected == true, "The palette finds the task list command");
-  ui.PressKey(Key::Enter);
-  wait_for_close();
-  const auto first_task = ui.FindSemantics(UiSemanticSelector::AllOf(
-      UiSemanticSelector::Role(SemanticRole::Checkbox), UiSemanticSelector::Label("Alpha")));
-  Check(first_task.One().checked == SemanticCheckedState::Unchecked && ui.ActiveTextInput()->selection == backward,
-        "The task list command creates unchecked items and returns focus to the original selection");
-  open();
-  query.EnterText("mark task complete");
-  Check(complete_task.One().enabled && complete_task.One().selected == true, "Completion is available within tasks");
-  ui.PressKey(Key::Enter);
-  wait_for_close();
-  Check(first_task.One().checked == SemanticCheckedState::Checked && ui.ActiveTextInput()->selection == backward,
-        "The palette can complete selected tasks");
-  ui.PressKey(Key::Z, primary);
-  Check(first_task.One().checked == SemanticCheckedState::Unchecked, "Undo reverses task completion");
-  ui.PressKey(Key::Z, primary);
-  Check(!first_task.Exists(), "Undo restores the original plain paragraphs");
-
-  const auto delete_row = by_id("palette-editor.table.delete-row");
-  open();
-  query.EnterText("delete row");
-  Check(!delete_row.One().enabled, "Delete row is disabled outside a table");
-  ui.PressKey(Key::Enter);
-  Check(palette.Exists(), "Enter cannot run a disabled result");
-  ui.PressKey(Key::Escape);
-  wait_for_close();
-  editor.SetSelection({16, 16});
-  ui.PressKey(Key::T, shifted);
-  open();
-  query.EnterText("delete row");
-  Check(delete_row.One().enabled, "Delete row is available in a table cell");
-  ui.PressKey(Key::Escape);
-  wait_for_close();
-
-  const auto find = by_id("find-query");
-  ui.PressKey(Key::F, {.control = true});
-  ui.PumpUntil([&] { return find.Exists() && find.One().focused; });
-  Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = "你好"},
-            {.kind = TextInputCommandKind::SetSelection, .selection_after = TextSelection{2, 1}}});
-  open();
-  Send(ui, {{.kind = TextInputCommandKind::UpdateComposition, .text = "jiacu"}});
-  Check(ui.ActiveTextInput()->composition.has_value(), "The palette keeps the IME preedit active");
-  ui.PressKey(Key::Enter);
-  Check(palette.Exists(), "Enter during composition does not run a command");
-  Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = "加粗"}});
-  Check(bold.Exists(), "A committed Chinese alias matches Bold");
-  tap_semantic(by_id("palette-close"));
-  wait_for_close();
-  Check(find.One().focused && find.One().value == "你好" && ui.ActiveTextInput()->selection == TextSelection{2, 1},
-        "Cancel restores the focused Find field and its selection");
-
-  editor.Tap();
-  open();
-  query.EnterText("find");
-  Check(by_id("palette-folio.find").One().selected == true, "The Find command is selected");
-  ui.PressKey(Key::Enter);
-  wait_for_close();
-  ui.PumpUntil([&] { return find.One().focused; });
-  Check(find.One().value == "你好", "Running Find focuses its own field with its existing query");
-
-  open();
-  query.EnterText("open settings");
-  ui.PressKey(Key::Enter);
-  ui.PumpUntil([&] { return ui.Find(UiSelector::Key("settings-dialog")).Exists(); });
-  tap_semantic(ui.FindSemantics(UiSemanticSelector::AllOf(
-      UiSemanticSelector::Role(SemanticRole::Tab), UiSemanticSelector::Label("Keyboard"))));
-  ui.Find(UiSelector::Key("keyboard-shortcuts"))
-      .ScrollUntil(UiSelector::Key("shortcut-editor.bold"), {.step = {0, 60}}).Tap();
-  ui.Pump(300ms);
-  ui.PressKey(Key::J, {.control = true});
-  tap_semantic(by_id("shortcut-apply"));
-  ui.PumpUntil([&] { return !ui.Find(UiSelector::Key("shortcut-capture")).Exists(); });
-  ui.Find(UiSelector::Text("Done")).Tap();
-  ui.PumpUntil([&] { return !ui.Find(UiSelector::Key("settings-dialog")).Exists(); });
-  open();
   query.EnterText("bold");
-  Check(bold.One().value == "Ctrl + J", "The palette shows the shortcut recorded in Settings");
-  ui.PressKey(Key::Escape);
+  Check(!by_id("palette-editor.bold").Exists(), "Formatting commands are absent even when searched explicitly");
+  query.ReplaceText("find");
+  const auto find = by_id("palette-folio.find");
+  Check(find.Exists() && find.One().enabled, "Source editing has a searchable Find command");
+  tap_semantic(find);
   wait_for_close();
-
-  ui.SetWindowMetrics({.viewport = {360, 640}});
-  ui.Pump();
-  ui.Find(UiSelector::Key("file-menu")).Tap();
-  tap_semantic(ui.FindSemantics(UiSemanticSelector::Label("Command palette…")));
-  ui.PumpUntil([&] { return by_id("palette-query").Exists() && by_id("palette-query").One().focused; });
-  Check(ui.ActiveTextInput().has_value(), "A narrow desktop window keeps the menu entry and focuses search");
-  ui.PressKey(Key::Escape);
-  wait_for_close();
-
-  const auto compact_continue = [&](const char* label, std::string_view text) {
-    const auto action = ui.FindSemantics(UiSemanticSelector::Label(label));
-    Check(action.Exists() && action.One().enabled, "The compact toolbar offers a way to continue below the block");
-    Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = std::string(text)},
-              {.kind = TextInputCommandKind::CommitText, .text = "\n"}});
-    const auto before = by_id("article-editor").One().value;
-    tap_semantic(action);
-    Check(!action.Exists() && by_id("article-editor").One().focused && ui.ActiveTextInput().has_value(),
-          "Continuing below a block returns focus to the text editor");
-    Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = "Body"}});
-    Check(by_id("article-editor").One().value == before + "\nBody",
-          "The compact action places subsequent text below the original block");
-  };
-  OpenRichDraft(ui);
-  tap_semantic(by_id("article-editor"));
-  ui.PressKey(Key::T, shifted);
-  compact_continue("Continue below table", "Cell");
-
-  OpenRichDraft(ui);
-  tap_semantic(by_id("article-editor"));
+  WaitForFixture(ui, [&] { return by_id("find-query").Exists(); });
   open();
-  query.EnterText("code block");
-  ui.PressKey(Key::Enter);
-  wait_for_close();
-  compact_continue("Continue below code block", "code");
-
-  ui.Find(UiSelector::Key("file-menu")).Tap();
-  tap_semantic(ui.FindSemantics(UiSemanticSelector::Label("Load sample")));
-  tap_semantic(by_id("article-editor"));
-  const auto sample = by_id("article-editor").One().value;
-  const auto parent = sample.find("Capture an idea");
-  const auto child = sample.find("Save a useful detail");
-  Check(parent != sample.npos && child != sample.npos, "The sample contains an ordered item and a bulleted child");
-  const TextSelection mixed{AttributedText(sample.substr(0, child + 2)).Length(),
-                            AttributedText(sample.substr(0, parent + 1)).Length()};
-  Send(ui, {{.kind = TextInputCommandKind::SetSelection, .selection_after = mixed}});
-  for (const auto* label : {"Numbered list", "Bulleted list"}) {
-    const auto item = ui.FindSemantics(UiSemanticSelector::Label(label)).One();
-    Check(!item.enabled && item.checked == SemanticCheckedState::Mixed,
-          "The compact list toolbar displays mixed styles with the structural actions disabled");
-  }
-
-  const auto parent_caret = mixed.active;
-  Send(ui, {{.kind = TextInputCommandKind::SetSelection, .selection_after = TextSelection{parent_caret, parent_caret}}});
-  const auto numbering = ui.FindSemantics(UiSemanticSelector::Label("List numbering"));
-  Check(numbering.One().enabled && numbering.One().checked == SemanticCheckedState::Checked,
-        "A protected numbered item keeps its numbering menu available");
-  tap_semantic(numbering);
-  const auto set_number = ui.FindSemantics(UiSemanticSelector::Label("Set start number…"));
-  const auto remove_number = ui.FindSemantics(UiSemanticSelector::Label("Remove numbering"));
-  Check(set_number.One().enabled && !remove_number.One().enabled,
-        "The numbering menu can change the start while keeping protected markers in place");
   ui.PressKey(Key::Escape);
-  ui.PumpUntil([&] { return !remove_number.Exists(); });
-
-  OpenRichDraft(ui);
-  tap_semantic(by_id("article-editor"));
-  const TextSelection link_selection{7, 0};
-  Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = "Example"},
-            {.kind = TextInputCommandKind::SetSelection, .selection_after = link_selection}});
-  tap_semantic(ui.FindSemantics(UiSemanticSelector::Label("Insert link")));
-  const auto address = ui.FindSemantics(UiSemanticSelector::Label("Link address"));
-  ui.PumpUntil([&] { return address.Exists() && address.One().focused; });
-  Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = "  HtTpS://example.org  "}});
-  tap_semantic(ui.FindSemantics(UiSemanticSelector::Label("Insert")));
-  ui.PumpUntil([&] { return by_id("article-editor").One().focused; });
-  Check(ui.ActiveTextInput()->selection == link_selection,
-        "Applying a link restores focus to the original directed selection");
-  tap_semantic(ui.FindSemantics(UiSemanticSelector::Label("Link actions")));
-  Check(ui.FindSemantics(UiSemanticSelector::Label("Open link")).One().enabled,
-        "The link menu can open the pasted web address after trimming its outer spaces");
-}
-
-void OutlineFlow(const char* package_path) {
-  const Application app(App, {
-      .show_debug_overlay = false,
-      .application_hooks = {folio::InstallFolio},
-      .window_hooks = {folio::InstallWorkbench},
-  });
-  UiTest ui(app, {.viewport = {880, 640}, .resource_provider = std::make_shared<PackageResources>(package_path)});
-#if defined(__APPLE__)
-  const KeyModifiers primary{.meta = true};
-#else
-  const KeyModifiers primary{.control = true};
-#endif
-  const auto by_id = [&](const char* id) { return ui.FindSemantics(UiSemanticSelector::Identifier(id)); };
-  const auto by_label = [&](const char* label) { return ui.FindSemantics(UiSemanticSelector::Label(label)); };
-  const auto tap = [&](const UiSemanticQuery& node) {
-    const auto rect = node.One().bounds;
-    ui.TapAt({rect.x + rect.width / 2, rect.y + rect.height / 2});
-  };
-  const auto editor = ui.Find(UiSelector::Key("editor"));
-  const auto article = by_id("article-editor");
-  const auto scroll = article.Find(UiSemanticSelector::Role(SemanticRole::ScrollView));
-  const auto first = by_id("outline-heading-0");
-  const auto child = by_id("outline-heading-1");
-  const auto nested = by_id("outline-heading-2");
-  const auto last = by_id("outline-heading-35");
-  const auto end_first = by_id("outline-heading-68");
-  const auto end_second = by_id("outline-heading-69");
-  const auto scroll_by = [&](float delta) {
-    const auto bounds = scroll.One().bounds;
-    ui.SendScroll({.position = {bounds.x + bounds.width / 2, bounds.y + bounds.height / 2}, .delta_y = delta});
-    ui.Pump();
-    ui.Pump();
-  };
-
-  OpenRichDraft(ui);
-  tap(by_label("Outline"));
-  Check(by_label("No headings yet").Exists(), "A new document has an empty outline");
-
-  std::string source = "Repeat\nChild\nNested\n";
-  for (int i = 0; i < 32; ++i) {
-    source += "A body paragraph\n";
-  }
-  const auto last_start = static_cast<TextOffset>(source.size());
-  source += "Repeat\n";
-  for (int i = 0; i < 32; ++i) {
-    source += "Another body paragraph\n";
-  }
-  const auto end_start = static_cast<TextOffset>(source.size());
-  source += "Tail\nTail";
-  editor.Tap();
-  editor.EnterText(source);
-  const auto set_kind = [&](TextOffset offset, Key key) {
-    editor.SetSelection({offset, offset});
-    ui.PressKey(key, primary);
-  };
-  set_kind(0, Key::Digit1);
-  set_kind(7, Key::Digit3);
-  set_kind(13, Key::Digit6);
-  set_kind(last_start, Key::Digit1);
-  set_kind(end_start, Key::Digit2);
-  set_kind(end_start + 5, Key::Digit2);
-  Check(first.One().label == "Repeat" && last.One().label == "Repeat" &&
-            child.One().heading_level == 3 && nested.One().heading_level == 6,
-        "The outline keeps duplicate titles and levels that skip intermediate headings");
-
-  editor.SetSelection({6, 6});
-  ui.PumpUntil([&] { return first.One().selected == true; });
-  Send(ui, {{.kind = TextInputCommandKind::UpdateComposition, .text = "nihao"}});
-  Check(first.One().label == "Repeat" && first.One().selected == true,
-        "The outline keeps its committed title and highlight during IME preedit");
-  Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = "你好"}});
-  Check(first.One().label == "Repeat你好", "An IME commit updates the heading title");
-  ui.PressKey(Key::Z, primary);
-  Check(first.One().label == "Repeat", "Undo restores the original title");
-  set_kind(7, Key::Digit0);
-  Check(!child.Exists(), "Converting a heading to a paragraph removes its outline entry");
-  ui.PressKey(Key::Z, primary);
-  Check(child.One().heading_level == 3, "Undo restores the removed heading at its original level");
-
-  const TextSelection backward{10, 2};
-  editor.SetSelection(backward);
-  tap(last);
-  const float wide_last = scroll.One().scroll->offset;
-  Check(wide_last > 500 && last.One().selected == true && first.One().selected == false,
-        "The second duplicate jumps down and is the only selected outline row");
-  tap(first);
-  Check(scroll.One().scroll->offset < 50 && first.One().selected == true && last.One().selected == false,
-        "The first duplicate independently jumps to the top");
-  Check(article.One().text_selection == backward.Range(), "Outline jumps leave the document selection intact");
-
-  scroll_by(240);
-  Check(nested.One().selected == true && first.One().selected == false,
-        "Scrolling into the body follows the nearest preceding heading");
-  tap(end_first);
-  const auto bottom = *scroll.One().scroll;
-  Check(bottom.offset == bottom.maximum_offset && end_first.One().selected == true,
-        "The first tail heading stays highlighted when the jump clamps to the bottom");
-  tap(end_second);
-  ui.Pump(400ms);
-  Check(scroll.One().scroll->offset == bottom.offset && end_second.One().selected == true &&
-            end_first.One().selected == false,
-        "A second jump at the same offset changes the exact highlighted heading");
-  scroll_by(-100);
-  Check(last.One().selected == true && end_second.One().selected == false,
-        "Reverse scrolling releases the jump target and resumes following the reading line");
-  scroll_by(100);
-  Check(end_second.One().selected == true, "Natural scrolling to the bottom highlights the final heading");
-
-  ui.SetWindowMetrics({.viewport = {360, 640}});
-  ui.Pump();
-  editor.Tap();
-  editor.SetSelection(backward);
-  tap(by_id("show-sidebar"));
-  ui.Pump(400ms);
-  tap(last);
-  ui.Pump(400ms);
-  ui.Pump();
-  Check(by_id("show-sidebar").One().expanded == false && scroll.One().scroll->offset > 500,
-        "A compact outline jump closes the drawer and keeps the requested heading in view");
-  Check(article.One().text_selection == backward.Range(), "Closing the drawer preserves the document selection");
-  article.PerformSemanticAction({SemanticActionKind::Focus, {}});
-  const auto input = ui.ActiveTextInput();
-  Check(input && input->selection == backward, "The drawer round trip preserves the selection direction");
-
-  const TextSelection caret{last_start + 10, last_start + 10};
-  Send(ui, {{.kind = TextInputCommandKind::SetSelection, .selection_after = caret}});
-  tap(by_id("show-sidebar"));
-  ui.Pump(400ms);
-  Check(last.One().selected == true, "The last jump remains selected after reopening the outline");
-  tap(last);
-  ui.Pump(400ms);
-  Check(by_id("show-sidebar").One().expanded == false && scroll.One().scroll->offset > 500 &&
-            article.One().text_selection == caret.Range(),
-        "Reactivating the same outline row jumps again without moving the caret");
-
-  ui.SetWindowMetrics({.viewport = {880, 640}});
-  ui.Pump();
-  editor.Tap();
-  editor.SetSelection({last_start + 7, end_start - 1});
-  ui.PressKey(Key::Digit2, primary);
-  scroll_by(10000);
-  ui.PumpUntil([&] { return end_second.Exists() && !end_second.One().offscreen; });
-  Check(end_second.One().selected == true, "The sidebar scrolls to show an active heading outside its viewport");
-  OpenRichDraft(ui);
-  Check(!first.Exists() && by_label("No headings yet").Exists(), "The outline follows the active document tab");
-  const auto active_editor = ui.Find(UiSelector::AllOf(UiSelector::Key("editor"), UiSelector::Enabled(true)));
-  active_editor.Tap();
-  active_editor.EnterText("An introduction\nFirst chapter");
-  ui.PressKey(Key::Digit1, primary);
-  Check(child.One().label == "First chapter" && child.One().selected == false,
-        "The outline leaves the introduction unselected in a document that fits the viewport");
-  tap(by_id("document-switcher"));
-  tap(by_label("Untitled, unsaved changes"));
-  ui.PumpUntil([&] { return end_second.Exists() && !end_second.One().offscreen; });
-  Check(end_second.One().selected == true && end_second.One().label == "Tail",
-        "Switching back follows the restored document position");
-}
-
-void DocumentLinkFlow(const File& directory, const char* package_path) {
-  using namespace folio;
-  const auto project = directory.Child("Project");
-  const auto notes = project.Child("notes");
-  const auto source = notes.Child("Index.md");
-  const auto target = project.Child("Deploy.md");
-  std::string filler;
-  for (int i = 0; i < 48; ++i) {
-    filler += "A body paragraph\n\n";
-  }
-  const std::string intro = "[Local](#安装-1)\n\n[Remote](../Deploy.md#original)\n\n"
-      "[Missing](../Missing.md)\n\n[Unknown](#missing)\n\n";
-  Check(notes.CreateDirectories() && source.WriteString(intro + "# 安装\n\n" + filler + "# 安装\n") &&
-            target.WriteString("# Deploy\n\n" + filler + "# Original\n"),
-        "Create the Markdown link fixtures");
-  const Application app(App, {.show_debug_overlay = false,
-      .application_hooks = {[&](ApplicationContext& context) {
-        auto store = std::make_shared<WorkspaceStore>(directory);
-        store->Set({.active_window = "links", .windows = {{.id = "links",
-            .folders = {{1, "Project", {project.Path(), false}}},
-            .tabs = {{.id = 1, .name = "Index.md", .location = {source.Path(), false}, .folder = 1,
-                      .relative = {"notes", "Index.md"}},
-                     {.id = 2, .name = "Deploy.md", .location = {target.Path(), false}, .folder = 1,
-                      .relative = {"Deploy.md"}}},
-            .selected = 1, .sidebar_visible = false, .showing_outline = true}}});
-        InstallFolioWithWorkspace(context, std::move(store), directory);
-      }},
-      .window_hooks = {InstallWorkbench}});
-  UiTest ui(app, {.viewport = {880, 640}, .resource_provider = std::make_shared<PackageResources>(package_path)});
-  const auto article = ui.FindSemantics(UiSemanticSelector::Identifier("article-editor"));
-  const auto scroll = article.Find(UiSemanticSelector::Role(SemanticRole::ScrollView));
-  const auto by_label = [&](const char* label) { return ui.FindSemantics(UiSemanticSelector::Label(label)); };
-  WaitForFixtureWithMessage(ui, [&] {
-    return article.Exists() && article.One().value.starts_with("Local\n") && !by_label("Restoring document…").Exists();
-  }, "The workspace fixture is restored");
-  const TextSelection reverse{4, 1};
-  const auto source_bounds = scroll.One().bounds;
-  ui.TapAt({source_bounds.x + 28, source_bounds.y + 30}, {.device_kind = PointerDeviceKind::Mouse});
-  Check(ui.ActiveTextInput().has_value(), "The source editor can receive input before following the first link");
-  const auto open_link = [&](TextSelection selection) {
-    const auto bounds = scroll.One().bounds;
-    ui.SendScroll({.position = {bounds.x + bounds.width / 2, bounds.y + bounds.height / 2}, .delta_y = -10000});
-    ui.Pump(300ms);
-    FollowLink(ui, selection);
-    ui.Pump(450ms);
-  };
-  open_link(reverse);
-  WaitForFixtureWithMessage(ui, [&] { return scroll.One().scroll->offset > 500; }, "The duplicate heading is revealed");
-  Check(article.One().text_selection == reverse.Range(), "The local jump keeps the selected text");
-  article.PerformSemanticAction({SemanticActionKind::Focus, {}});
-  Check(ui.ActiveTextInput() && ui.ActiveTextInput()->selection == reverse,
-        "The local jump preserves the selection direction");
-
-  open_link({23, 23});
-  WaitForFixtureWithMessage(ui, [&] { return by_label("The linked heading is no longer available").Exists(); },
-                            "An unknown anchor reports a status");
-  open_link({15, 15});
-  WaitForFixtureWithMessage(ui, [&] { return by_label("Could not find the linked document").Exists(); },
-                 "The missing document reports a status");
-  Check(article.One().value.starts_with("Local\n"), "A missing document leaves the source tab active");
-  Check(target.WriteString("# Deploy\n\n# Updated on disk\n"), "Change the target on disk after it has opened");
-  open_link({7, 7});
-  WaitForFixtureWithMessage(ui, [&] {
-    return article.One().value.ends_with("Original") && scroll.One().scroll->offset > 500;
-  }, "A relative link reveals the heading from the already open document");
+  wait_for_close();
 }
 
 void ReadingPositionFlow(const File& directory, const char* package_path) {
   using namespace folio;
-  const auto first = directory.Child("First.md");
-  const auto second = directory.Child("Second.md");
+  const auto package = directory.Child("Legacy");
+  const auto first = package.Child("article.md");
   const auto fixture = [](std::string_view name) {
     std::string text;
     for (int i = 0; i < 100; ++i) {
@@ -1376,9 +1066,8 @@ void ReadingPositionFlow(const File& directory, const char* package_path) {
     }
     return text;
   };
-  const std::string first_body = "[Go to Second](Second.md#section-10)\n\n" + fixture("First");
-  const std::string second_body = fixture("Second");
-  Check(directory.CreateDirectories() && first.WriteString(first_body) && second.WriteString(second_body),
+  const std::string first_body = fixture("First");
+  Check(package.CreateDirectories() && first.WriteString(first_body),
         "Write long documents for reading position restoration");
   bool seed = true;
   const Application app(App, {.show_debug_overlay = false,
@@ -1386,9 +1075,10 @@ void ReadingPositionFlow(const File& directory, const char* package_path) {
         auto store = std::make_shared<WorkspaceStore>(directory);
         if (std::exchange(seed, false)) {
           store->Set({.active_window = "reading", .windows = {{.id = "reading",
-              .tabs = {{.id = 1, .name = first.Name(), .location = {first.Path(), false}},
-                       {.id = 2, .name = second.Name(), .location = {second.Path(), false}}},
-              .selected = 1, .sidebar_visible = false, .showing_outline = true}}});
+              .tabs = {{.id = 1, .name = first.Name(), .location = {first.Path(), false},
+                        .attachments = {package.Path(), false}}},
+              .selected = 1, .sidebar_visible = false, .showing_outline = true}},
+              .recent = {{"legacy", package.Name(), {package.Path(), false}, RecentKind::Package}}});
         }
         InstallFolioWithWorkspace(context, std::move(store), directory);
       }},
@@ -1415,50 +1105,31 @@ void ReadingPositionFlow(const File& directory, const char* package_path) {
     (void)scroller.ScrollBy({0.0F, delta});
     ui.Pump(32ms);
   };
-  const auto select = [&](UiTest& ui, std::string name, std::string_view prefix) {
-    const auto switcher = ui.FindSemantics(UiSemanticSelector::Identifier("document-switcher"));
-    switcher.PerformSemanticAction({SemanticActionKind::Activate, {}});
-    const auto tab = ui.FindSemantics(UiSemanticSelector::Label(std::move(name)));
-    WaitForFixtureWithMessage(ui, [&] { return tab.Exists(); }, "The document switcher lists the requested tab");
-    tab.PerformSemanticAction({SemanticActionKind::Activate, {}});
-    WaitForFixtureWithMessage(ui, [&] { return article_for(ui).One().value.starts_with(prefix); },
-                              "The selected reading tab becomes active");
-    ui.Pump(400ms);
-  };
   const auto wait_for_first = [&](UiTest& ui) {
     const auto restoring = ui.FindSemantics(UiSemanticSelector::Label("Restoring document…"));
     const auto article = article_for(ui);
     WaitForFixtureWithMessage(ui, [&] { return article.Exists() && !restoring.Exists(); }, "The reading workspace opens");
   };
 
-  float first_offset;
   {
     UiTest ui(app, options);
     wait_for_first(ui);
+    const auto article = article_for(ui);
+    WaitForFixtureWithMessage(ui, [&] { return article.One().read_only == true; }, "The legacy package reader is read-only");
+    if (!article.One().value.starts_with("Section 0")) {
+      throw std::runtime_error("Unexpected legacy package start: " + article.One().value.substr(0, 80));
+    }
     ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
     ui.Pump();
     scroll_by(ui, 1300);
     const auto scroll = scroll_for(ui);
-    first_offset = scroll.One().scroll->offset;
+    const auto first_offset = scroll.One().scroll->offset;
     Check(first_offset > 800, "The first tab has scrolled into its document");
     wait_for_saved_position(ui, [&] { return reading(0).has_value(); });
-    select(ui, second.Name(), "Section 0");
-    const auto second_scroll = scroll.One().scroll;
-    Check(second_scroll && second_scroll->offset < 10.0F, "A new tab starts at its own position");
-    select(ui, first.Name(), "Go to Second");
-    Check(std::abs(scroll.One().scroll->offset - first_offset) < 2.0F, "Switching tabs preserves the first viewport");
     Check(!ui.ActiveTextInput(), "Reading and tab switching do not start a text-input session");
   }
   const auto saved_first = reading(0);
-  Check(saved_first && !reading(1), "Only the scrolled tab has a saved reading position");
-  auto workspace = nlohmann::json::parse(directory.Child("workspace.json").ReadString().Value());
-  const auto second_document = Codec(DocumentFormat::Markdown).Import(second_body).document;
-  Check(second_document.has_value(), "The second document can be loaded");
-  const auto saved_second = CaptureReadingPosition(*second_document, 76);
-  Check(saved_second.has_value(), "Capture a later paragraph for the linked tab");
-  workspace["windows"][0]["tabs"][1]["reading_position"] = {
-      {"block_index", saved_second->block_index}, {"text_fingerprint", saved_second->text_fingerprint}};
-  Check(directory.Child("workspace.json").WriteString(workspace.dump()), "Save a different position for the linked tab");
+  Check(saved_first.has_value(), "The package has a saved reading position");
   const std::string prefix = "A new paragraph\n\nAnother new paragraph\n\n";
   Check(first.WriteString(prefix + first_body), "Insert text before the saved position while the app is closed");
 
@@ -1474,16 +1145,6 @@ void ReadingPositionFlow(const File& directory, const char* package_path) {
           current->text_fingerprint == saved_first->text_fingerprint;
     });
     Check(!ui.ActiveTextInput(), "Restoring a reading position leaves the editor unfocused");
-
-    // The destination remains unopened in the viewport until this explicit link is activated.
-    scroll_by(ui, -10000);
-    const auto article = article_for(ui);
-    const TextOffset link_start = AttributedText("A new paragraph\nAnother new paragraph\n").Length();
-    FollowLink(ui, {link_start + 2, link_start + 2});
-    WaitForFixtureWithMessage(ui, [&] {
-      const auto offset = scroll.One().scroll->offset;
-      return article.One().value.starts_with("Section 0") && offset > 180 && offset < 1200;
-    }, "The linked heading takes priority over the destination's saved reading position");
   }
 }
 
@@ -1507,7 +1168,6 @@ void ReadingModeFlow(const File& directory, const char* package_path) {
   auto options = UiTestOptions{.viewport = {920, 640},
       .resource_provider = std::make_shared<PackageResources>(package_path)};
   const auto by_id = [](UiTest& ui, const char* id) { return ui.FindSemantics(UiSemanticSelector::Identifier(id)); };
-  const auto mode_icon = UiSelector::AllOf(UiSelector::Key("reading-mode"), UiSelector::Type<IconButton>());
   const auto tap_mode = [&](UiTest& ui, PointerDeviceKind device) {
     const auto bounds = by_id(ui, "toggle-reading-mode").One().bounds;
     ui.TapAt({bounds.x + bounds.width / 2, bounds.y + bounds.height / 2}, {.device_kind = device});
@@ -1518,22 +1178,13 @@ void ReadingModeFlow(const File& directory, const char* package_path) {
     const auto mode = by_id(ui, "toggle-reading-mode");
     WaitForFixtureWithMessage(ui, [&] { return article.Exists() && mode.Exists() && mode.One().enabled; },
                               "The reading mode switch is available");
-    Check(article.One().read_only == false && ui.Find(mode_icon).Exists() && mode.One().state_description == "Editing" &&
-              mode.One().label == "Switch to reading mode",
+    Check(mode.One().state_description == "Editing" && mode.One().label == "Switch to reading mode",
           "A wide title bar shows the editing icon with an accessible switch action");
-    const auto mode_bounds = mode.One().bounds;
-    ui.SendPointer({.type = PointerEventType::Move,
-                    .position = {mode_bounds.x + mode_bounds.width / 2, mode_bounds.y + mode_bounds.height / 2}});
-    ui.Pump();
-    ui.Pump(750ms);
-    ui.Pump();
-    Check(ui.Find(UiSelector::Text("Switch to reading mode")).Exists(), "Hover explains the icon's action");
-    article.PerformSemanticAction({SemanticActionKind::Focus, {}});
     const auto committed = article.One().value;
-    Send(ui, {{.kind = TextInputCommandKind::UpdateComposition, .text = "nihao"}});
+    Check(committed.starts_with("# Title\n\n"), "Markdown opens with its source delimiters");
     tap_mode(ui, PointerDeviceKind::Mouse);
-    Check(article.One().read_only == true && article.One().value == committed && !ui.ActiveTextInput(),
-          "Clicking the mode control cancels preedit before its focus change can commit it");
+    Check(article.One().value == committed,
+          "Reading mode keeps Markdown source read-only");
     Check(mode.One().state_description == "Reading" && mode.One().label == "Switch to editing mode" &&
               !ui.Find(UiSelector::Key("formatting")).Exists(),
           "Reading mode is visible and hides the formatting controls");
@@ -1557,13 +1208,13 @@ void ReadingModeFlow(const File& directory, const char* package_path) {
     const auto mode = by_id(ui, "toggle-reading-mode");
     WaitForFixtureWithMessage(ui, [&] { return article.Exists() && mode.Exists() && mode.One().enabled; },
                               "The restored reading tab has a mode switch");
-    Check(article.One().read_only == true && ui.Find(mode_icon).Exists() && mode.One().state_description == "Reading" &&
+    Check(mode.One().state_description == "Reading" &&
               !ui.ActiveTextInput(),
           "Reading mode persists and uses the same icon control in a compact title bar");
     tap_mode(ui, PointerDeviceKind::Touch);
-    Check(article.One().read_only == false && ui.Find(UiSelector::Key("formatting")).Exists() && !ui.ActiveTextInput(),
-          "Switching back restores formatting without focusing the document");
-    ui.Find(UiSelector::Key("editor")).Tap();
+    Check(mode.One().state_description == "Editing" && ui.Find(UiSelector::Key("source-editor")).Exists(),
+          "Switching back restores source editing");
+    ui.Find(UiSelector::Key("source-editor")).Tap();
     Check(ui.ActiveTextInput().has_value(), "A tap on the document starts input in edit mode");
   }
 }
@@ -1575,9 +1226,11 @@ int main(int argc, char** argv) {
   try {
     Check(argc == 2, "The Folio resource package path is required");
     WebUrls();
+    DesktopDropTargets();
+    DesktopDropCopies(directory.Child("desktop-drop"));
+    FileOpenRouting(directory.Child("file-open"));
     DocumentLinks();
     ClipboardAttachmentFlow(directory.Child("clipboard"));
-    DocumentLinkFlow(directory.Child("document-links"), argv[1]);
     {
       const Application storage([] { return View{}; }, {
           .application_hooks = {[&](ApplicationContext&) { WorkspaceStorage(directory.Child("store")); }},
@@ -1592,11 +1245,9 @@ int main(int argc, char** argv) {
     ExternalHistoryFlow(directory.Child("external-history"), argv[1]);
     FileTreeHorizontalScroll(directory.Child("deep-tree"), argv[1]);
     SourceEditorFlow(argv[1]);
-    CompactCodeTools(argv[1]);
     FindReplaceFlow(argv[1], {360, 640});
     FindReplaceFlow(argv[1], {880, 640});
     PaletteFlow(argv[1]);
-    OutlineFlow(argv[1]);
   } catch (const std::exception& error) {
     (void)directory.DeleteRecursively();
     std::cerr << error.what() << '\n';

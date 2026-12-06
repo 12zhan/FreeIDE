@@ -1,0 +1,11 @@
+{
+  "name": "material-icon-theme",
+  "version": "5.39.0",
+  "commit": "a7ffd480d308a153b95cf241999dbaaa58bf4992",
+  "license": "MIT",
+  "iconPack": "angular",
+  "renderer": "resvg 0.45.1",
+  "pixels": 64,
+  "icons": 1192,
+  "associations": 13323
+}

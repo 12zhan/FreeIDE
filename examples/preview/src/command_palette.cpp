@@ -114,8 +114,8 @@ std::vector<CommandResult> FindCommands(std::string_view query, const CommandPal
   const auto normalized = NormalizeSearch(query);
   std::vector<CommandResult> results;
   for (const auto& command : ShortcutCommands()) {
-    if (const auto* action = std::get_if<FolioCommand>(&command.command);
-        action && *action == FolioCommand::OpenCommandPalette) {
+    const auto* action = std::get_if<FolioCommand>(&command.command);
+    if (!action || *action == FolioCommand::OpenCommandPalette) {
       continue;
     }
     auto label = resources.GetString(CommandLabel(command), configuration);
@@ -162,14 +162,14 @@ View CommandRow(const CommandResult& result, std::span<const KeyCombination> key
   View status;
   if (!result.state.enabled) {
     status = Text(l10n::unavailable_here, TextRole::Label)
-        .With(FontSize(11.0F), Foreground(colors.on_surface_variant));
+        .With(FontSize(11.0F * UiFontScale(theme)), Foreground(colors.on_surface_variant));
   } else if (result.state.checked && *result.state.checked != CheckState::Off) {
     status = Text(*result.state.checked == CheckState::On ? "✓" : "–", TextRole::Label)
         .With(Foreground(colors.primary));
   }
   const auto shortcut_view = shortcut.empty() ? View{} : View(
       Text(shortcut, TextRole::Label)
-          .Style(TextStyle{Font::Monospace(11.0F), colors.on_surface_variant})
+          .Style(TextStyle{Font::Monospace(11.0F * UiFontScale(theme)), colors.on_surface_variant})
           .With(Padding(EdgeInsets::Symmetric(6.0F, 4.0F)),
                 Background(colors.surface_container_high), CornerRadius(theme.shapes.extra_small)));
   return Row {

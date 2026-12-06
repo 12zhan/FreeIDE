@@ -23,7 +23,8 @@ struct ThemePreset {
 
 std::span<const ThemePreset> ThemePresets();
 const ThemePreset& ResolveTheme(std::string_view id, huxerui::ThemeBrightness system_brightness);
-huxerui::ThemeDefinition FolioTheme(const ThemePreset& preset);
+huxerui::ThemeDefinition FolioTheme(const ThemePreset& preset, int ui_font_percent = 100);
+inline float UiFontScale(const huxerui::ThemeSpec& theme) { return theme.typography.body_medium / 14.0F; }
 huxerui::Color PendingEditsColor(huxerui::ThemeBrightness brightness);
 huxerui::View PrimaryAction(huxerui::View button, const huxerui::ThemeSpec& theme);
 /// Keeps short dialog actions proportionate while preserving the touch target on mobile.

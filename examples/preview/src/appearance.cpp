@@ -150,11 +150,13 @@ const ThemePreset& ResolveTheme(std::string_view id, ThemeBrightness system_brig
   return system_brightness == ThemeBrightness::Dark ? evergreen : grove;
 }
 
-ThemeDefinition FolioTheme(const ThemePreset& preset) {
+ThemeDefinition FolioTheme(const ThemePreset& preset, int ui_font_percent) {
+  const float font_scale = static_cast<float>(ui_font_percent) / 100.0F;
   auto theme = preset.brightness == ThemeBrightness::Dark ? MaterialDarkThemeSpec() : MaterialLightThemeSpec();
   theme.colors = preset.colors;
-  theme.typography = {.body_large = 16.0F, .body_medium = 14.0F, .body_small = 12.0F,
-                      .label_large = 13.0F, .title_large = 19.0F, .headline_small = 28.0F};
+  theme.typography = {.body_large = 16.0F * font_scale, .body_medium = 14.0F * font_scale,
+                      .body_small = 12.0F * font_scale, .label_large = 13.0F * font_scale,
+                      .title_large = 19.0F * font_scale, .headline_small = 28.0F * font_scale};
   theme.shapes = {.extra_small = 5.0F, .small = 7.0F, .medium = 8.0F, .large = 12.0F,
                   .extra_large = 16.0F};
   const auto& colors = theme.colors;

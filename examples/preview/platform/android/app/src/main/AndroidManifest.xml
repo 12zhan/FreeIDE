@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <application
         android:name=".MainApplication"
         android:allowBackup="true"
@@ -8,6 +9,11 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <!-- FreeIDE approves plugins for in-process execution only. -->
+        <service android:name="org.huxerui.lib.pluginkit.WorkerService$Slot0" tools:node="remove" />
+        <service android:name="org.huxerui.lib.pluginkit.WorkerService$Slot1" tools:node="remove" />
+        <service android:name="org.huxerui.lib.pluginkit.WorkerService$Slot2" tools:node="remove" />
+        <service android:name="org.huxerui.lib.pluginkit.WorkerService$Slot3" tools:node="remove" />
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode"

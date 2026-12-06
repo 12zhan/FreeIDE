@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "freeide.material_icon",
+  "version": "@PROJECT_VERSION@",
+  "target": "@package_target@",
+  "execution_modes": ["in_process"],
+  "cpp_abi": "@cpp_abi@",
+  "extensions": [
+    {
+      "point": "freeide.icon-themes",
+      "metadata": {"name": "Material Icon Theme"}
+    }
+  ]
+}

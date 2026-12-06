@@ -28,7 +28,8 @@ struct ShortcutDraft {
 };
 
 View KeyLabel(StringVariant label, const ThemeSpec& theme) {
-  return Text(std::move(label), TextRole::Label).Style(TextStyle{Font::Monospace(12.0F), theme.colors.on_surface})
+  return Text(std::move(label), TextRole::Label)
+      .Style(TextStyle{Font::Monospace(12.0F * UiFontScale(theme)), theme.colors.on_surface})
       .With(Padding(EdgeInsets::Symmetric(7.0F, 4.0F)), Background(theme.colors.surface_container_high),
             CornerRadius(theme.shapes.extra_small));
 }
@@ -52,7 +53,6 @@ View EditShortcutDialog(DialogContext context, const ShortcutCommand* command) {
   const auto store = UseService<SettingsStore>();
   const auto focus = UseViewHandle();
   const auto draft = UseState(ShortcutDraft{});
-  const auto focused = UseState(false);
   Lifecycle([focus] { focus.RequestFocus(true); });
   const auto& value = draft.Get();
   const auto captured_label = value.keys ? StringVariant{ShortcutLabel(*value.keys)} : StringVariant{l10n::press_shortcut};
@@ -69,7 +69,6 @@ View EditShortcutDialog(DialogContext context, const ShortcutCommand* command) {
   const auto capture = Row {
     Text(captured_label, TextRole::Label).With(Grow(), Foreground(theme.colors.on_surface)),
   }.OnClick([focus] { focus.RequestFocus(true); })
-    .On<ViewEvents::FocusChanged>([focused](bool value) { focused = value; })
     .On<ViewEvents::KeyIntercept>([draft](const KeyEvent& event) {
       if (event.type != KeyEventType::Down || event.key == Key::Tab || event.key == Key::Escape ||
           (event.key >= Key::ShiftLeft && event.key <= Key::ScrollLock)) {
@@ -83,7 +82,8 @@ View EditShortcutDialog(DialogContext context, const ShortcutCommand* command) {
       return true;
     }).With(focus, Focusable{}, Frame{.min_height = 48.0F}, CrossAlign(CrossAxisAlignment::Center),
             Padding(EdgeInsets::Symmetric(12.0F, 5.0F)), Background(theme.colors.surface_container),
-            Border{focused.Get() ? theme.colors.primary : theme.colors.outline, 1.0F},
+            Border{theme.colors.outline, 1.0F},
+             Indication{.focus = IndicationLayer{.border = Border{theme.colors.primary, 1.0F}}},
             CornerRadius(theme.shapes.small), PointerCursor(PointerCursorKind::Hand),
             Semantics{.role = SemanticRole::Button, .label = l10n::record_shortcut, .value = captured_label,
                       .identifier = "shortcut-capture", .descendants = SemanticDescendantPolicy::Exclude})

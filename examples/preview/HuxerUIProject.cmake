@@ -30,23 +30,47 @@ if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     endif ()
 endif ()
 
+set(freeide_sdk_components)
+set(freeide_build_shared_sdk OFF)
+set(freeide_build_static_sdk ON)
+if (WIN32 AND NOT HUXERUI_LIBRARY_GRAPH_ONLY)
+    # HuxerUI's app and library helpers prefer the static target when both exist.
+    # Select only shared so the app and plugins use the same HuxerUI instance.
+    set(freeide_sdk_components COMPONENTS shared)
+    set(freeide_build_shared_sdk ON)
+    set(freeide_build_static_sdk OFF)
+endif ()
+
 if (NOT TARGET HuxerUI::huxerui AND NOT TARGET HuxerUI::huxerui_static)
     set(HUXERUI_HOME "$ENV{HUXERUI_HOME}" CACHE PATH "HuxerUI framework directory")
     if (HUXERUI_HOME AND EXISTS "${HUXERUI_HOME}/CMakeLists.txt"
             AND EXISTS "${HUXERUI_HOME}/include/huxerui/huxerui.h")
         set(HUXERUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
         set(HUXERUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-        set(HUXERUI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-        set(HUXERUI_BUILD_STATIC ON CACHE BOOL "" FORCE)
+        set(HUXERUI_BUILD_SHARED ${freeide_build_shared_sdk} CACHE BOOL "" FORCE)
+        set(HUXERUI_BUILD_STATIC ${freeide_build_static_sdk} CACHE BOOL "" FORCE)
         add_subdirectory("${HUXERUI_HOME}" "${CMAKE_BINARY_DIR}/huxerui-sdk" EXCLUDE_FROM_ALL)
+        if (freeide_build_shared_sdk)
+            get_directory_property(HuxerUI_VERSION DIRECTORY "${HUXERUI_HOME}" DEFINITION PROJECT_VERSION)
+        endif ()
     elseif (HUXERUI_HOME)
-        find_package(HuxerUI CONFIG REQUIRED
+        find_package(HuxerUI CONFIG REQUIRED ${freeide_sdk_components}
                 PATHS "${HUXERUI_HOME}"
                 NO_DEFAULT_PATH
                 NO_CMAKE_FIND_ROOT_PATH
         )
     else ()
-        find_package(HuxerUI CONFIG REQUIRED)
+        find_package(HuxerUI CONFIG REQUIRED ${freeide_sdk_components})
+    endif ()
+endif ()
+
+if (freeide_build_shared_sdk)
+    if (NOT TARGET HuxerUI::huxerui OR TARGET HuxerUI::huxerui_static)
+        message(FATAL_ERROR "FreeIDE on Windows requires the shared HuxerUI SDK alone")
+    endif ()
+    get_target_property(freeide_sdk_type HuxerUI::huxerui TYPE)
+    if (NOT freeide_sdk_type STREQUAL "SHARED_LIBRARY" OR NOT HuxerUI_VERSION)
+        message(FATAL_ERROR "FreeIDE on Windows requires a versioned shared HuxerUI SDK")
     endif ()
 endif ()
 

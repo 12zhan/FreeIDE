@@ -1,14 +1,14 @@
 # FreeIDE
 
-FreeIDE is a writing and source editing app built with [Lib-RichEditor](../../README.md), Lib-CodeEditor, and HuxerUI.
+FreeIDE is a source and plain-text editor built with Lib-CodeEditor and HuxerUI. [Lib-RichEditor](../../README.md) provides compatibility with existing document packages.
 
-**New document** opens a plain-text code editor with line numbers, undo/redo, and find/replace. **Load code sample** opens a C++ example. Opening a recognized source extension such as `.cpp`, `.py`, or `.js` selects its language for syntax highlighting. **Save** uses the workspace for new tabs when available. **Export copy…** can write the source as a plain UTF-8 file. Existing Markdown and RichEditor JSON documents still open in the rich editor unless they contain a source document saved by FreeIDE. Use **New rich document** to start a formatted document.
+**New document** opens a plain-text editor with line numbers, undo/redo, and find/replace. **Load code sample** opens a C++ example. External Markdown and JSON files open as source. Use **Open document package…** to view existing formatted documents read-only.
 
 ## Code editor settings
 
 The code editor defaults to the bundled Maple Mono font from the Lib-CodeEditor preview. In **Settings → Editor**, select **Maple Mono (built in)** or **Use system monospace**, or enter the name of an installed font family and select **Apply**. The code editor and font preview use the same setting. Maple Mono is distributed under the [SIL Open Font License 1.1](resources/raw/fonts/MapleMono-LICENSE.txt).
 
-To add highlighting for a file extension, choose **Load template**, edit the SweetLine JSON, and select **Install rule**. You can also choose **Import JSON…** to install a standalone grammar from disk. Set `name`, `fileSuffixes`, and `states.default`. For example, the template includes the `.demo` extension and highlights `let`, `print`, and `#` comments. Rules with the same name replace the installed version. The most recently installed rule for an extension takes precedence. Installed rules and the font preference persist across launches.
+In **Settings → Syntax rules**, choose **Load template**, edit the SweetLine JSON, and select **Install rule**. You can also choose **Import JSON…** to install a standalone grammar from disk. Set `name`, `fileSuffixes`, and `states.default`. For example, the template includes the `.demo` extension and highlights `let`, `print`, and `#` comments. Rules with the same name replace the installed version. The most recently installed rule for an extension takes precedence. Installed rules and the font preference persist across launches.
 
 ## Build and run
 
@@ -35,15 +35,23 @@ huxerui run macos --config debug
 huxerui run android --config debug --abi arm64-v8a --java-home "$(/usr/libexec/java_home -v 17)"
 ```
 
+## Native plugins
+
+FreeIDE supports in-process file handlers and icon themes on Windows and Android. Use CMake 3.24 or later. Build the `FreeIDE-plugin-sdk` target to publish the headers and ABI stamp for your platform. Android plugin builds also use the shared runtime published by that target and `ANDROID_STL=c++_shared`. See the [standalone `.note` example](plugins/note/README.md) for a Windows file handler.
+
+Install the Material Icon Theme package from **File actions → Plugins → Install plugin…**. It contributes original Material icons to the file tree and editor tabs, including folder open and closed variants and light theme variants. An enabled icon theme applies across FreeIDE windows.
+
 ## Sidebar and document library
 
 The sidebar switches between **Files** and **Outline**. **Files** shows the app-owned **Workspace**, mounted directories under **External locations**, and **Recently opened** files and folders. **Outline** shows headings from the current document, highlights the section in view, and jumps to a selected heading while preserving the caret and selection. Resize or hide the sidebar on desktop. On compact hosts, **Show sidebar** opens the drawer and the file name in the header opens the tab switcher.
 
 On hosts with app storage, the first **Save** of a new document creates a RichEditor JSON package in **Workspace**. Each package holds the document and its attachments under a stable ID. Use **Import to Workspace…** or **Import into this folder…** to copy a file and its attachments into the library. Use **Save to Workspace** to copy an open external document into the library and switch the tab to that copy. The library item menu supports renaming, moving, and permanent deletion. The confirmation for a nonempty folder shows the number of affected documents and subfolders. Deleting an open document warns if it has unsaved changes.
 
-**Open file…** opens supported source files, RichEditor JSON, `.md`, and `.markdown` directly. **Open folder…** mounts an external directory and requests write access on platforms that support it, so you can create files and folders from the sidebar. Use **Open folder read-only…** to browse without granting write access. **Remove from external locations** unmounts a folder, and **Recently opened** can reopen a file or remount a folder. If relative images need access to their source directory, use **Locate attachments…**.
+**Open file…** opens UTF-8 text directly, including `.txt` and files with unrecognized extensions. Syntax highlighting is optional. On Windows, opening a local non-text file from the file picker, file tree, or an editor drop shows the system's **Open with** dialog. **Open folder…** mounts an external directory and requests write access on platforms that support it, so you can create files and folders from the sidebar. Use **Open folder read-only…** to browse without granting write access. **Remove from external locations** unmounts a folder, and **Recently opened** can reopen a file or remount a folder. If relative images need access to their source directory, use **Locate attachments…**.
 
-On Windows, drag files or folders from File Explorer into FreeIDE. Supported files open in tabs, and folders appear under **External locations**. Whether you can create files or subfolders in a dropped folder depends on its Windows permissions.
+On desktop, each editor group has its own tabs. Use **Split editor right** or **Split editor down** in the file menu to open a new group with an empty code tab. You can drag tabs between groups or to an editor edge to split, and resize the groups by dragging their separators. On restart, restored tabs open in one group.
+
+On Windows and Linux, drag files or folders into FreeIDE. The drag badge shows the item type and count. Drop a file in the center of an editor group to open it there. Near an edge, the highlighted half previews the new group. Dropped folders in the editor appear under **External locations**. Dropping onto a writable external folder in the file tree copies the items without overwriting existing entries. A drop on a file row copies into its parent folder.
 
 ## Workspace restoration
 
@@ -51,7 +59,7 @@ At startup, FreeIDE restores the recorded active window with its saved tabs, sel
 
 Each restored tab returns to its last reading position without moving the caret or opening the software keyboard. FreeIDE tries to find the same paragraph after nearby edits and falls back to the preceding heading when it cannot. Following a document link goes to its heading even if the destination tab has a saved reading position.
 
-Use the title bar to switch between **Reading** and **Editing**. Reading mode keeps text selection, copying, find, outline navigation, and links available. Each tab remembers its mode across workspace restoration. On Android and iOS, a newly opened external document starts in reading mode. New documents and documents opened from the app workspace start in editing mode.
+Use the title bar to switch between **Reading** and **Editing**. Reading mode keeps text selection, copying, find, outline navigation, and links available. Each tab remembers its mode across workspace restoration. On Android and iOS, a newly opened external document starts in reading mode. Legacy formatted documents in the workspace are read-only.
 
 ## Opening and saving files
 
@@ -61,60 +69,20 @@ If a document fails to open, the dialog lists the import issues by file. When Ma
 
 Desktop windows have independent tabs and sidebars. The library and **Recently opened** are shared across windows. When saving back to an external file, **Save** checks the original for changes and uses its existing format. **Save as…** creates and binds a file in a writable directory. **Export copy…** creates a separate JSON or Markdown copy.
 
-## Attachments
+## Existing document packages
 
-FreeIDE stages newly inserted images under `attachments/` and uses relative references. Replacement gives the new image its own name, keeping the original available to Undo. **Save as…** and **Export copy…** create a subfolder for a document with local attachments. Move the entire subfolder to keep the references valid. **Open document package…** opens an existing `article.json` or `article.md` and resolves its images from the selected folder.
-
-FreeIDE resolves local PNG and JPEG files from `attachments/` and migrates structured references alongside the document.
+Open old packages to read formatted content, follow links, and browse the outline. Keep the original package folder and its attachments together.
 
 ## Settings and shortcuts
 
-open **Settings** from the sidebar or **File actions**. **Appearance** offers **Follow system** and eight themes. **Editor** controls text size and reading width. In **Keyboard**, choose a command and press a combination on a physical keyboard to replace its current shortcuts. Confirming a conflict removes just the overlapping combination from the other command. Clear or restore a command from its shortcut dialog, or use **Restore all defaults** in the keyboard settings. Preferences apply immediately across windows and are restored on launch. On compact screens, the toolbar pins **Undo** and the overflow menu and puts the actions for the current selection first in the horizontally scrollable area. Hover or long-press an icon to see its command.
+open **Settings** from the sidebar or **File actions**. **Appearance** offers eight themes, **Follow system**, and a UI font scale from 85% to 150%. The editor text size is configured separately. **Editor** controls text size and reading width. In **Keyboard**, choose a command and press a combination on a physical keyboard to replace its current shortcuts. Confirming a conflict removes just the overlapping combination from the other command. Clear or restore a command from its shortcut dialog, or use **Restore all defaults** in the keyboard settings. Preferences apply immediately across windows and are restored on launch.
 
 On desktop, open **Command palette…** from **File actions**, or press **Command+Shift+P** on macOS or **Ctrl+Shift+P** on other platforms. Search by command name or a common Chinese alias. Results show the current shortcut and whether the action can run at the current caret or selection. Use the arrow keys and Enter to run a result, or select it directly. Android and iOS omit the menu entry and the **Keyboard** settings page. The shortcuts, including the palette binding, remain available with a physical keyboard.
 
 FreeIDE follows the system language. Its interface supports English, Simplified Chinese, Japanese, Korean, German, French, and Spanish. English is the fallback.
 
-FreeIDE's desktop **Keyboard** settings list the configurable grid commands.
-
 ## Find and replace
 
 Open **Find** and expand **Find and replace**. The desktop shortcut is **Command+R** on macOS or **Ctrl+R** on Windows and Linux. On Android, **Ctrl+R** works with a physical keyboard. Use the find bar on the Web to leave the browser reload shortcut available.
 
-Search matches literal, case-sensitive text within each paragraph, heading, table cell, or code block. **Replace** advances to the next match. **Replace all** uses the matches found before the edit and can be undone in one step. Leave **Replace with** empty to delete matching text.
-
-## Copy and paste
-
-Copy from an editor selection and paste into another tab to keep the document structure, including formulas and full tables. On native apps, local attachments that fit in the clipboard item are copied with the text and saved alongside the destination document. If a cut cannot preserve the selected content, FreeIDE keeps the selection and reports the reason. Browsers without support for the RichEditor format can still cut plain paragraphs and copy HTML or plain text.
-
-Rich text exchanged with other apps supports bold, italic, underline, strikethrough, links, and line breaks. Choose **Paste as plain text** in the formatting overflow menu, or press Ctrl+Shift+V or Command+Shift+V.
-
-## Formulas
-
-FreeIDE uses a custom block for standalone LaTeX and offers source editing and copying LaTeX from the formatting bar. RaTeX renders formulas locally on each supported preview platform. Unsupported expressions and builds with rendering disabled display editable source.
-
-FreeIDE registers its own formula mappings and retains the existing `huxerui.latex` type in JSON v1. It imports inline dollar spans, standalone double-dollar spans, and `math` fences. Display formulas export as `math` fences to preserve the source, including whitespace and line breaks. The JSON codec preserves formula data regardless of the active Markdown mappings.
-
-## Try the editor
-
-Choose **File actions** → **Load sample**, then enter Chinese text with an IME and select across paragraphs. Apply underline and bold in separate actions, undo bold, and check that the underline and committed text remain. Choose **Save as…** with JSON, then reopen the saved file with **Open file…**. Export a Markdown copy to see the underline diagnostic. Confirm **Export with loss…** to continue.
-
-Open the text style menu to switch between paragraph, heading levels 1 through 6, and code block. Select text to insert a link, or place the caret inside an existing link to edit, copy, or remove its address.
-
-Use **Open link** in the link menu or the mobile editing toolbar. On desktop, Command-click on macOS or Ctrl-click on Windows and Linux follows the link. HTTP and HTTPS links open in the system browser.
-
-In the outline, use the heading's context menu or long-press it to **Copy heading link**. A link such as `#安装-1` jumps to the second matching heading in the current document. Links use the visible title and document order, so renaming or reordering headings can change their addresses.
-
-Relative links such as `./Guide.md#setup` and `../Guide/Deploy.md` open external Markdown or RichEditor JSON documents from the source file's folder. Open a parent folder to follow links between subfolders inside it. If you opened a single file and the platform requires directory access, FreeIDE asks for its containing folder. A missing file keeps the current tab open. A missing heading opens the target document and shows a status message.
-
-FreeIDE centers search matches as the viewport resizes, including when the software keyboard is dismissed.
-
-Place the caret in the sample's ordered list and open **List numbering** to set a starting number, restart at one, or change the indent. Undo restores the previous numbering, and the new start can be saved in JSON and Markdown.
-
-Toggle a sample task by clicking or tapping its checkbox. Use **Task list** in the desktop toolbar or under **More formatting** → **Lists and quote** on a compact screen to add a checkbox at the caret. Enter creates an unchecked item. Undo and redo restore task changes, and reopening JSON or Markdown restores their completion states.
-
-To exercise tables, select a cell in the sample. The compact toolbar shows **+ Row** and **+ Column**. Open **Table actions** → **Column alignment** to change the selected column. Enter Chinese text in one cell, save, and reopen JSON. A Markdown copy preserves the table and its alignments while it has a header and representable styles. Turn off **Header row** to verify the diagnostic, then export with loss to save a table with a synthesized header. Use **More formatting** → **Insert** → **Insert divider** to add a thematic break.
-
-To exercise images, place the caret in a top-level paragraph and choose **Insert image** to select a PNG or JPEG. On compact screens, find it under **More formatting** → **Insert**. Selecting an image dismisses the software keyboard and shows **Size**, **Replace**, and **+ Image** on the compact toolbar. Drag a corner or open the size dialog to set the width or height and watch the other dimension update. Size the pair to fit on the same line and undo a resize. Choose **Save as…**, move the resulting subfolder, and mount it with **Open folder…** to reopen the document from **External locations**. A Markdown copy includes the referenced local attachments.
-
-Enter starts a new paragraph without carrying over pending inline formats. At the start of a list item's text, Enter creates an empty sibling above it and puts the caret in the new item. At the end of a parent item's leading text, Enter adds the next sibling after its sublist. With content still following an empty subitem in the parent, Enter leaves an unmarked continuation when it can preserve the parent's marker. Otherwise it removes the empty item and moves the caret to the next block, as Backspace does. Enter or Backspace on a trailing empty list item or quote paragraph exits that structure at the caret. In code and table cells, the keyboard's Enter key inserts a newline inside the block. On mobile, **Continue below** in the toolbar moves the caret to the following paragraph. Shift+Enter keeps the format on a break within a paragraph.
+Search matches literal, case-sensitive text. Leave **Replace with** empty to delete matching text. Legacy document previews support search and copy.

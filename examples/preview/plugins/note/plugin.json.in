@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "freeide.example.note",
+  "version": "@PROJECT_VERSION@",
+  "target": "@package_target@",
+  "execution_modes": ["in_process"],
+  "cpp_abi": "@cpp_abi@",
+  "extensions": [
+    {
+      "point": "freeide.file-handlers",
+      "metadata": {
+        "suffixes": [".note"],
+        "icon": "data"
+      }
+    }
+  ]
+}

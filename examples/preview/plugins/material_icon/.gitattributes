@@ -1,0 +1,5 @@
+# The XIDE export is packaged byte-for-byte, including its line endings.
+resources/raw/icons/*.png binary
+resources/raw/icon-theme.map -text
+resources/raw/LICENSE -text
+resources/raw/upstream.json -text

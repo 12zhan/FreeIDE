@@ -66,6 +66,11 @@ huxerui_use_library(${PROJECT_NAME}
         PATH "${FOLIO_CODEEDITOR_SOURCE_DIR}"
 )
 
+# The Android shell's library graph is configured without the Android toolchain.
+if (WIN32 OR ANDROID OR HUXERUI_LIBRARY_GRAPH_ONLY)
+    include(plugin-sdk/PluginKitHost.cmake)
+endif ()
+
 if(NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/bigobj>)
     target_link_libraries(${PROJECT_NAME} PRIVATE nlohmann_json::nlohmann_json)
@@ -77,7 +82,8 @@ if(NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(PkgConfig REQUIRED)
         pkg_check_modules(FOLIO_GIO REQUIRED IMPORTED_TARGET gio-2.0)
-        target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::FOLIO_GIO)
+        pkg_check_modules(FOLIO_GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.14)
+        target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::FOLIO_GIO PkgConfig::FOLIO_GTK4)
     endif ()
     include(math/renderer.cmake)
 endif()

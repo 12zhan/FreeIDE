@@ -17,6 +17,17 @@
 #include "document_library.h"
 #include "document_links.h"
 #include "desktop_drop.h"
+#if defined(_WIN32)
+#include "tab_drag_preview_windows.h"
+#include <huxerui/windows/platform_registry.h>
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "desktop_drop_linux.h"
+#endif
+#include "drop_copy.h"
+#include "drop_feedback.h"
+#include "file_open.h"
+#include "file_plugins.h"
 #include "labels.h"
 #include "settings.h"
 #include "workspace_store.h"
@@ -35,14 +46,8 @@ namespace {
 
 using DocumentId = std::uint64_t;
 
-std::optional<DocumentFormat> DocumentFormatFor(std::string_view name, const SettingsStore& settings) {
-  if (auto format = FormatOf(name)) return format;
-  if (settings.SyntaxFor(name)) return DocumentFormat::Source;
-  return std::nullopt;
-}
-
 FilePickerFilter DocumentFilter(const SettingsStore& settings) {
-  FilePickerFilter filter{.name = "Source and documents", .extensions = {"json", "md", "markdown"},
+  FilePickerFilter filter{.name = "Source and text", .extensions = {"json", "md", "markdown"},
                          .content_types = {"application/json", "text/markdown", "text/plain", "text/*"}};
   for (const auto& language : SourceLanguages()) filter.extensions.emplace_back(language.extension);
   for (const auto& syntax : settings.Syntaxes()) {
@@ -62,6 +67,7 @@ struct DocumentFile {
   std::optional<File> identity;
   std::shared_ptr<DocumentLibrary> library;
   std::string library_id;
+  bool package = false;
 
   std::string Name() const {
     if (library) {
@@ -76,7 +82,7 @@ struct DocumentFile {
 using Target = std::shared_ptr<DocumentFile>;
 
 bool SameFile(const Target& first, const Target& second) {
-  return first == second || (first->identity && first->identity == second->identity);
+  return first == second || (first->package == second->package && first->identity && first->identity == second->identity);
 }
 
 std::string LocationLabel(const DocumentFile& file) {
@@ -94,6 +100,7 @@ struct SavedDocument {
   DocumentFormat format;
   RichDocument snapshot;
   Bytes bytes;
+  bool plugin_preview = false;
 };
 
 struct AttachmentLocation {
@@ -106,7 +113,7 @@ struct AttachmentLocation {
         clipboard_attachments(ClipboardAttachmentsFor(working_directory, this->directories)) {}
 };
 
-enum class Operation { Idle, PickImage, LocateAttachments, Save, Export, Delete };
+enum class Operation { Idle, LocateAttachments, Save, Export, Delete };
 
 struct FolderEntry;
 using Entry = std::shared_ptr<FolderEntry>;
@@ -123,7 +130,6 @@ struct DocumentTab {
   State<std::optional<std::string>> code_text{std::nullopt};
   State<bool> code_read_only{false};
   std::optional<std::pair<std::string, std::string>> source;
-  State<std::optional<ViewHandle>> editor_focus{std::nullopt};
   State<Operation> operation{Operation::Idle};
   State<FindPanelState> find{FindPanelState{}};
   State<std::string> status{std::string{}};
@@ -167,27 +173,23 @@ struct DocumentTab {
 
   RichDocument Snapshot() const {
     if (source) return StoreCode(code_text.Get().value_or(source->first), source->second);
-    const auto& controller = editor.Get();
-    return controller ? controller->Document() : initial;
+    return initial;
   }
 
   bool Dirty() const {
-    static const RichDocument empty;
     const auto& original = saved.Get();
     if (source) {
       const auto baseline = original ? StoredCode(original->snapshot) : std::nullopt;
       const auto& text = code_text.Get();
       return (text ? *text : source->first) != (baseline ? std::string_view(baseline->first) : std::string_view{});
     }
-    return Snapshot() != (original ? original->snapshot : empty);
+    return false;
   }
 
   bool Busy() const { return operation.Get() != Operation::Idle; }
 
   bool IsReadOnly() const {
-    if (source) return code_read_only.Get();
-    const auto& controller = editor.Get();
-    return controller ? controller->IsReadOnly() : initial_read_only;
+    return !source || code_read_only.Get();
   }
 
   std::string_view LibraryId() const {
@@ -296,11 +298,27 @@ struct PaneSizes {
   bool operator==(const PaneSizes&) const = default;
 };
 
+std::string PanelId(DocumentId id) { return std::to_string(id); }
+
+std::string FirstSelectedPanel(const DockTree& tree) {
+  if (!tree.Selected().empty()) return std::string(tree.Selected());
+  return tree.Children().empty() ? std::string{} : FirstSelectedPanel(tree.Children().front());
+}
+
+const DockTree* PanelGroup(const DockTree& tree, std::string_view id) {
+  if (std::ranges::find(tree.Panels(), id) != tree.Panels().end()) return &tree;
+  for (const auto& child : tree.Children()) {
+    if (const auto* result = PanelGroup(child, id)) return result;
+  }
+  return nullptr;
+}
+
 struct Workspace {
   std::string id = UniqueName("window-");
   std::optional<WindowHandle> window;
   State<std::vector<Tab>> tabs{std::vector<Tab>{}};
   State<DocumentId> selected{0};
+  State<DockTree> editors{DockTree{}};
   State<std::vector<Entry>> folders{std::vector<Entry>{}};
   State<bool> files_open{true};
   State<bool> external_open{true};
@@ -314,6 +332,9 @@ struct Workspace {
   State<bool> showing_open_issues{false};
   State<std::shared_ptr<CloseRequest>> closing{std::shared_ptr<CloseRequest>{}};
   State<std::string> status{std::string{}};
+  std::shared_ptr<DropLayout> drop_layout = std::make_shared<DropLayout>();
+  State<std::optional<DropFeedback>> drop_feedback{std::nullopt};
+  bool detached = false;
   bool allow_close = false;
   bool palette_open = false;
   State<bool> restoring{false};
@@ -325,6 +346,27 @@ struct Workspace {
     const auto& open = tabs.Get();
     const auto found = std::ranges::find_if(open, [id](const Tab& tab) { return tab->id == id; });
     return found == open.end() ? nullptr : *found;
+  }
+
+  Tab Panel(std::string_view panel) const {
+    const auto& open = tabs.Get();
+    const auto it = std::ranges::find_if(open, [panel](const Tab& tab) { return PanelId(tab->id) == panel; });
+    return it == open.end() ? Tab{} : *it;
+  }
+
+  void SelectTab(const Tab& tab) const {
+    const auto panel = PanelId(tab->id);
+    if (editors->Contains(panel)) editors = editors->Select(panel);
+    selected = tab->id;
+  }
+
+  void DockTab(const Tab& tab, DocumentId anchor, DockPlacement placement) const {
+    const auto panel = PanelId(tab->id);
+    auto target = PanelId(anchor);
+    const auto& tree = editors.Get();
+    if (!tree.Contains(target)) target = FirstSelectedPanel(tree);
+    editors = target.empty() ? DockTree::Tabs({panel}) : tree.Dock(panel, target, placement);
+    SelectTab(tab);
   }
 
   void PruneFolders() const {
@@ -343,6 +385,11 @@ struct Workspace {
       });
     });
   }
+};
+
+struct EditorTabDrag {
+  std::weak_ptr<Workspace> source;
+  DocumentId document;
 };
 
 using LibraryIds = std::set<std::string, std::less<>>;
@@ -373,11 +420,20 @@ void PruneLibraryReferences(WorkspaceRecord& record, const Removed& removed) {
 
 struct FolioState {
   std::shared_ptr<SettingsStore> settings;
+#ifdef FREEIDE_HAS_PLUGINKIT
+  std::shared_ptr<FilePlugins> file_plugins;
+  std::string file_plugins_error;
+#endif
   std::shared_ptr<WorkspaceStore> store;
   std::shared_ptr<DocumentLibrary> library;
   std::optional<File> temporary_directory;
   std::vector<WorkspaceWindowRecord> restore_windows;
   std::optional<WorkspaceWindowRecord> installing;
+  std::shared_ptr<Workspace> installing_detached;
+  State<std::optional<DocumentId>> dragging_tab{std::nullopt};
+  std::optional<EditorTabDrag> tab_drag;
+  std::optional<std::pair<std::weak_ptr<Workspace>, DropHit>> tab_destination;
+  std::function<void()> close_tab_preview;
   State<std::size_t> restoring{0};
   State<bool> deleting_library_entries{false};
   State<std::vector<Recent>> recent{std::vector<Recent>{}};
@@ -452,7 +508,8 @@ struct FolioState {
           record.folder = location.root->id;
           record.relative = std::move(location.path);
         }
-      } else if (target.directory && !target.directory->AsFile()) {
+      }
+      if (target.package && target.directory) {
         record.package = target.directory->Name();
       }
       window.tabs.push_back(std::move(record));
@@ -503,7 +560,7 @@ struct FolioState {
     if (const auto* files = std::get_if<FileActivation>(&activation)) {
       pending_files.Update([&](auto& pending) {
         for (const auto& file : files->files) {
-          if (file.Type() == FileType::File && DocumentFormatFor(file.Name(), *settings)) {
+          if (file.Type() == FileType::File) {
             pending.push_back(std::make_shared<DocumentFile>(DocumentFile{file, {}, {}}));
           }
         }
@@ -622,6 +679,7 @@ struct FolioState {
       const auto replacement = removing_active ? static_cast<std::size_t>(std::count_if(
           open.begin(), std::ranges::find(open, active), [&](const Tab& tab) { return !ids.contains(tab->LibraryId()); }))
           : 0;
+      auto remaining = owner->editors.Get();
       std::erase_if(open, [&](const Tab& tab) {
         if (tab->library_folder && ids.contains(*tab->library_folder)) {
           tab->library_folder.reset();
@@ -632,11 +690,15 @@ struct FolioState {
         if (tab->working_directory) {
           temporary.push_back(*tab->working_directory);
         }
+        remaining = remaining.Remove(PanelId(tab->id));
         return true;
       });
+      owner->editors = std::move(remaining);
       if (removing_active) {
-        const auto selected = open.empty() ? 0 : open[std::min(replacement, open.size() - 1)]->id;
-        owner->selected = selected;
+        const auto replacement_tab = open.empty() ? Tab{} : open[std::min(replacement, open.size() - 1)];
+        if (replacement_tab) owner->SelectTab(replacement_tab);
+        else owner->selected = 0;
+        const auto selected = owner->selected.Get();
         const auto window = std::ranges::find(saved.windows, owner->id, &WorkspaceWindowRecord::id);
         if (window != saved.windows.end() &&
             std::ranges::find(window->tabs, selected, &WorkspaceTabRecord::id) != window->tabs.end()) {
@@ -691,8 +753,7 @@ struct OpenFailure {
   Target target;
   std::string message;
   std::vector<ConversionIssue> issues;
-  std::optional<RichDocument> lossy_copy;
-  std::optional<std::string> import_parent;
+  bool system_open = false;
 };
 
 struct OpenedDocument {
@@ -742,7 +803,6 @@ public:
   bool CanExecute(FolioCommand command) const;
   void Execute(FolioCommand command, bool keyboard = false) const;
   void NewDocument(bool sample = false, std::optional<std::string> library_folder = {}) const;
-  void NewRichDocument(bool sample = false) const;
   void OpenLibraryDocument(std::string id) const;
   void SetLibraryExpanded(std::string id, bool expanded) const;
   void RenameLibraryEntry(std::string id) const;
@@ -755,15 +815,27 @@ public:
   void RecordReadingPosition(const Tab& tab, std::optional<ReadingPosition> position) const;
   void FollowDocumentLink(Tab tab, DocumentLink link) const;
   void NewWindow() const;
+  void ShowSettings(std::string page = "appearance-options") const;
+#ifdef FREEIDE_HAS_PLUGINKIT
+  void ShowPlugins() const;
+  void PickPlugin() const;
+  void ConfirmRemovePlugin(std::shared_ptr<FilePlugins> plugins, std::string id, std::string digest) const;
+#endif
+  void DetachTab(const EditorTabDrag& drag) const;
+  void MoveTab(const EditorTabDrag& drag, const std::shared_ptr<Workspace>& destination, const DropHit& hit) const;
+  std::optional<bool> HoverTabDrop(Point point) const;
+  bool DropTabAt(const EditorTabDrag& drag, Point point) const;
+  void FinishTabDrag(const EditorTabDrag& drag, bool detach) const;
   void PickOpen(OpenKind kind) const { PickOpen(OpenRequest{kind}); }
   void PickOpen(OpenRequest request) const;
   void OpenRecent(Recent item) const;
   void RemoveExternalFolder(const Entry& folder) const;
   void OpenKnown(Target target, Entry source_folder = {}) const;
   void OpenActivated() const;
-#if defined(_WIN32)
-  void OpenDroppedPaths(std::vector<File> paths) const;
-#endif
+  bool CanDrop() const;
+  bool HoverDrop(const DesktopDropPreview& preview) const;
+  bool DropPaths(Point point, std::vector<File> paths) const;
+  void OpenDroppedPaths(std::vector<File> paths, DropHit hit) const;
   void RestoreWorkspace() const;
   void RestoreWindows() const;
   void RelocateTab(Tab tab) const;
@@ -771,8 +843,9 @@ public:
   void SetExpanded(const Entry& entry, bool expanded) const;
   void RequestNewChild(Entry folder, ChildKind kind) const;
   void Select(const Tab& tab) const;
+  void SplitEditor(DockPlacement placement) const;
+  void ApplyEditorLayout(DockTree tree) const;
   void ToggleReadingMode(const Tab& tab) const;
-  void PickImage(Tab tab, RichEditorController editor, ViewHandle focus, bool replace, bool inline_image) const;
   void LocateAttachments(Tab tab) const;
 
   void RequestSave(Tab tab, WriteKind kind) const;
@@ -792,9 +865,10 @@ private:
   std::optional<OpenedDocument> ActivateExisting(const Target& target, const Entry& source_folder,
                                                   const std::vector<std::string>& relative) const;
   Task<OpenResult> OpenTarget(Target target, const Entry& source_folder,
-                             const std::vector<std::string>& relative) const;
+                             const std::vector<std::string>& relative, bool document_package) const;
   Task<void> OpenTargets(std::vector<Target> targets, Entry source_folder = {}, RecentKind kind = RecentKind::File,
-                         std::string recent_id = {}, std::optional<LinkDestination> link = {}) const;
+                         std::string recent_id = {}, std::optional<LinkDestination> link = {},
+                         std::optional<DropHit> editor_drop = {}, bool allow_system = true) const;
   Task<void> OpenLinkedDocument(Tab tab, LinkDestination destination, FolderDocumentLocation source,
                                FileSource directory, bool offer_folder) const;
   void ChooseLinkFolder(Tab tab, LinkDestination destination, FolderDocumentLocation source) const;
@@ -842,13 +916,14 @@ bool WorkbenchActions::CanExecute(FolioCommand command) const {
   case FolioCommand::OpenFile:
     return picker->CanOpenFiles();
   case FolioCommand::Save:
-    return tab && !tab->unresolved.Get() && !tab->Busy();
+    return tab && tab->source && !tab->unresolved.Get() && !tab->Busy() &&
+        (!tab->saved.Get() || !tab->saved.Get()->plugin_preview);
   case FolioCommand::SaveAs: {
     if (!tab || tab->unresolved.Get() || tab->Busy()) {
       return false;
     }
     const auto& saved = tab->saved.Get();
-    const bool exports = IsMobilePlatform() || (saved && saved->target->library);
+    const bool exports = !tab->source || IsMobilePlatform() || (saved && saved->target->library);
     return picker->CanOpenDirectories(true) || (exports && picker->CanSaveFiles());
   }
   case FolioCommand::Find:
@@ -882,7 +957,7 @@ void WorkbenchActions::Execute(FolioCommand command, bool keyboard) const {
   case FolioCommand::SaveAs: {
     const auto tab = workspace->Selected();
     const auto& saved = tab->saved.Get();
-    RequestSave(tab, IsMobilePlatform() || (saved && saved->target->library) ? WriteKind::Export : WriteKind::SaveAs);
+    RequestSave(tab, !tab->source || IsMobilePlatform() || (saved && saved->target->library) ? WriteKind::Export : WriteKind::SaveAs);
     break;
   }
   case FolioCommand::Find:
@@ -905,7 +980,7 @@ void WorkbenchActions::Execute(FolioCommand command, bool keyboard) const {
     if (modal_sidebar) {
       sidebar_open = false;
     }
-    dialog.Show(SettingsDialog);
+    ShowSettings();
     break;
   case FolioCommand::OpenCommandPalette:
     ShowCommandPalette(keyboard);
@@ -915,42 +990,19 @@ void WorkbenchActions::Execute(FolioCommand command, bool keyboard) const {
 
 void WorkbenchActions::ShowCommandPalette(bool keyboard) const {
   const auto tab = workspace->Selected();
-  const auto editor = tab ? tab->editor.Get() : std::nullopt;
   const auto current = [workspace = workspace, window = window, tab] {
     return window.IsOpen() && workspace->Selected() == tab;
   };
-  const auto editor_current = [current, tab, editor] {
-    return current() && editor && tab->editor.Get() == editor && tab->operation.Get() != Operation::PickImage;
+  const auto state = [self = *this, current](const ShortcutCommand& entry) -> CommandState {
+    const auto* command = std::get_if<FolioCommand>(&entry.command);
+    return {command && current() && self.CanExecute(*command)};
   };
-  const auto state = [self = *this, current, editor_current, editor](const ShortcutCommand& entry) -> CommandState {
-    if (!current()) {
-      return {};
-    }
-    if (const auto* command = std::get_if<FolioCommand>(&entry.command)) {
-      return {self.CanExecute(*command)};
-    }
-    return self.Available() && editor_current()
-        ? editor->GetCommandState(std::get<EditorCommand>(entry.command)) : CommandState{};
-  };
-  const auto invoke = [self = *this, state, current, editor_current, tab, editor](
-      const ShortcutCommand& entry) -> std::function<void()> {
+  const auto invoke = [self = *this, state, current](const ShortcutCommand& entry) -> std::function<void()> {
     if (!state(entry).enabled) {
       return {};
     }
-    if (const auto* command = std::get_if<FolioCommand>(&entry.command)) {
-      return [self, current, command = *command] {
-        if (current()) {
-          self.Execute(command);
-        }
-      };
-    }
-    editor->Execute(std::get<EditorCommand>(entry.command));
-    return [self, editor_current, tab] {
-      if (self.Available() && editor_current()) {
-        if (const auto& focus = tab->editor_focus.Get()) {
-          focus->RequestFocus();
-        }
-      }
+    return [self, current, command = std::get<FolioCommand>(entry.command)] {
+      if (current()) self.Execute(command);
     };
   };
   const CommandPaletteOptions options{
@@ -1069,7 +1121,7 @@ Tab WorkbenchActions::AddTab(std::string name, RichDocument snapshot, std::share
   if (saved) {
     attachment_directory = saved->target->directory;
   }
-  const bool read_only = IsMobilePlatform() && saved && !saved->target->library;
+  const bool read_only = saved && (saved->plugin_preview || (IsMobilePlatform() && !saved->target->library));
   auto tab = std::make_shared<DocumentTab>(++folio->next_document, std::move(name), NewWorkingDirectory(application),
                                            std::move(snapshot), std::move(saved), std::move(attachment_directory));
   tab->initial_read_only = read_only;
@@ -1078,6 +1130,7 @@ Tab WorkbenchActions::AddTab(std::string name, RichDocument snapshot, std::share
   tab->source_relative = std::move(relative);
   tab->library_folder = std::move(library_folder);
   workspace->tabs.Update([&](auto& open) { open.push_back(tab); });
+  workspace->DockTab(tab, workspace->selected.Get(), DockPlacement::TabAfter);
   Select(tab);
   return tab;
 }
@@ -1103,25 +1156,6 @@ int main() {
     name += " " + std::to_string(number);
   }
   AddTab(std::move(name), StoreCode({}, "text"), {}, {}, {}, std::move(library_folder));
-}
-
-void WorkbenchActions::NewRichDocument(bool sample) const {
-  if (!Available()) return;
-  if (sample) {
-    auto imported = LoadSample();
-    if (imported.document) {
-      AddTab("Field notes", std::move(*imported.document));
-    } else {
-      Status({}, IssueMessage(imported.issues));
-    }
-    return;
-  }
-  const auto number = ++folio->next_draft;
-  auto name = resources->GetString(l10n::untitled);
-  if (number != 1) {
-    name += " " + std::to_string(number);
-  }
-  AddTab(std::move(name), RichDocument{});
 }
 
 void WorkbenchActions::OpenLibraryDocument(std::string id) const {
@@ -1154,23 +1188,189 @@ void WorkbenchActions::NewWindow() const {
   }
 }
 
+bool CanTransferTab(const Workspace& workspace) {
+  return !workspace.restoring.Get() && !workspace.picking.Get() && !workspace.closing.Get() &&
+      !workspace.showing_open_issues.Get() && !workspace.palette_open;
+}
+
+void WorkbenchActions::DetachTab(const EditorTabDrag& drag) const {
+  const auto source = drag.source.lock();
+  const auto tab = source ? source->Panel(PanelId(drag.document)) : Tab{};
+  if (!Available() || !source || !CanTransferTab(*source) || !tab || tab->Busy() ||
+      tab->unresolved.Get() || !application.SupportsMultipleWindows()) return;
+  auto destination = std::make_shared<Workspace>();
+  destination->detached = true;
+  destination->sidebar_visible = false;
+  folio->installing_detached = destination;
+  try {
+    destination->window = application.OpenWindow(App, FolioWindowOptions());
+    MoveTab(drag, destination, {{DropArea::Kind::Editor}, {}});
+  } catch (const std::exception& error) {
+    folio->installing_detached.reset();
+    Status({}, error.what());
+  }
+}
+
+void WorkbenchActions::MoveTab(const EditorTabDrag& drag, const std::shared_ptr<Workspace>& destination,
+                              const DropHit& hit) const {
+  const auto source = drag.source.lock();
+  const auto panel = PanelId(drag.document);
+  const auto tab = source ? source->Panel(panel) : Tab{};
+  if (!tab || !CanTransferTab(*source) || !CanTransferTab(*destination) || !destination->window ||
+      !destination->window->IsOpen() || tab->Busy() || tab->unresolved.Get() ||
+      folio->deleting_library_entries.Get()) return;
+  if (source == destination) {
+    destination->DockTab(tab, hit.area.editor, hit.placement);
+    Select(tab);
+    return;
+  }
+
+  // The legacy preview must restore its viewport when it mounts in the destination.
+  if (!tab->source) {
+    tab->editor = std::nullopt;
+    tab->restore_reading_position = tab->reading_position.has_value();
+  }
+  tab->find.Update([](FindPanelState& find) { find.focused = FindField::None; });
+  if (const auto& original = tab->saved.Get()) {
+    auto location = TabFolderLocation(tab, original->target);
+    if (location.root && location.root->directory) {
+      Entry matching_root;
+      for (const auto& root : destination->folders.Get()) {
+        if (root->directory && ((root->identity && root->identity == location.root->identity) ||
+            (!root->recent_id.empty() && root->recent_id == location.root->recent_id))) {
+          matching_root = root;
+          break;
+        }
+      }
+      if (!matching_root) {
+        matching_root = std::make_shared<FolderEntry>(FolderEntry{++destination->next_entry, location.root->name,
+            location.root->directory, {}, location.root->identity});
+        matching_root->mounted = false;
+        matching_root->recent_id = location.root->recent_id;
+        destination->folders.Update([&](auto& roots) { roots.push_back(matching_root); });
+      }
+      tab->source_folder = matching_root;
+      tab->source_relative = std::move(location.path);
+    }
+  }
+  const auto before = source->editors.Get();
+  const auto* group = PanelGroup(before, panel);
+  const auto group_selection = group ? FirstSelectedPanel(group->Remove(panel)) : std::string{};
+  source->editors = before.Remove(panel);
+  source->tabs.Update([&](auto& tabs) { std::erase(tabs, tab); });
+  if (source->selected.Get() == tab->id) {
+    const auto next = source->Panel(group_selection.empty() ? FirstSelectedPanel(source->editors.Get()) : group_selection);
+    if (next) source->SelectTab(next);
+    else source->selected = 0;
+  }
+  source->PruneFolders();
+  destination->tabs.Update([&](auto& tabs) { tabs.push_back(tab); });
+  destination->DockTab(tab, hit.area.editor, hit.placement);
+  if (source->detached && source->tabs->empty() && source->window) {
+    source->allow_close = true;
+    folio->Forget(*source);
+    source->window->Close();
+  } else {
+    folio->Persist(*source);
+  }
+  folio->Persist(*destination, true);
+  destination->window->Activate();
+}
+
+std::optional<bool> WorkbenchActions::HoverTabDrop(Point point) const {
+  if (!folio->tab_drag) return std::nullopt;
+  const auto source = folio->tab_drag->source.lock();
+  if (!source || !CanTransferTab(*source)) return false;
+  const auto hit = Available() && CanTransferTab(*workspace) ? workspace->drop_layout->HitTab(point) : std::nullopt;
+  // The native drag card owns pointer tracking. Tab feedback only paints the destination.
+  const auto feedback = hit ? std::optional(DropFeedback{{{}, DesktopDropKind::File, 0}, hit}) : std::nullopt;
+  if (workspace->drop_feedback.Get() != feedback) workspace->drop_feedback = feedback;
+  return hit.has_value();
+}
+
+bool WorkbenchActions::DropTabAt(const EditorTabDrag& drag, Point point) const {
+  workspace->drop_feedback = std::nullopt;
+  if (!folio->tab_drag || folio->tab_drag->document != drag.document ||
+      !Available() || !CanTransferTab(*workspace)) return false;
+  const auto hit = workspace->drop_layout->HitTab(point);
+  if (!hit) return false;
+  folio->tab_destination = std::pair{std::weak_ptr(workspace), *hit};
+  return true;
+}
+
+void WorkbenchActions::FinishTabDrag(const EditorTabDrag& drag, bool detach) const {
+  if (!folio->tab_drag || folio->tab_drag->document != drag.document) return;
+  folio->tab_drag.reset();
+  folio->dragging_tab = std::nullopt;
+  if (auto cleanup = std::exchange(folio->close_tab_preview, {})) cleanup();
+  for (const auto& weak : folio->windows) {
+    if (const auto owner = weak.lock()) owner->drop_feedback = std::nullopt;
+  }
+  auto destination = std::exchange(folio->tab_destination, std::nullopt);
+  if (destination) {
+    application_tasks.Post([self = *this, drag, destination = *destination] {
+      if (const auto owner = destination.first.lock()) self.MoveTab(drag, owner, destination.second);
+    });
+  } else if (detach) {
+    tasks.Post([self = *this, drag] { self.DetachTab(drag); });
+  }
+}
+
 void WorkbenchActions::Select(const Tab& tab) const {
-  workspace->selected = tab->id;
+  workspace->SelectTab(tab);
   workspace->drawer_open = false;
   folio->Persist(*workspace, !workspace->restoring.Get() && folio->restoring.Get() == 0);
 }
 
+void WorkbenchActions::SplitEditor(DockPlacement placement) const {
+  if (!Available()) return;
+  const auto anchor = workspace->selected.Get();
+  if (!anchor) return;
+  const auto tab = AddTab(resources->GetString(l10n::untitled), StoreCode({}, "text"));
+  workspace->DockTab(tab, anchor, placement);
+  Select(tab);
+}
+
+void WorkbenchActions::ApplyEditorLayout(DockTree tree) const {
+  if (!Available()) return;
+  const auto before = workspace->editors.Get();
+  for (const auto& tab : workspace->tabs.Get()) {
+    if (!tree.Contains(PanelId(tab->id))) {
+      RequestClose(tab);
+      return;
+    }
+  }
+  if (tree == before) return;
+  // Selection and docking both select the acted-on panel in their destination group.
+  Tab changed;
+  Tab newly_selected;
+  for (const auto& tab : workspace->tabs.Get()) {
+    const auto panel = PanelId(tab->id);
+    const auto* group = PanelGroup(tree, panel);
+    const auto* old = PanelGroup(before, panel);
+    if (!group || group->Selected() != panel || !old) continue;
+    if (!std::ranges::equal(group->Panels(), old->Panels())) changed = tab;
+    if (old->Selected() != panel) newly_selected = tab;
+  }
+  workspace->editors = std::move(tree);
+  if (newly_selected || changed) {
+    const auto active = workspace->Selected();
+    // Keep the active panel when relocation changes its group, even if another group exposes a new tab.
+    const auto* active_now = active ? PanelGroup(workspace->editors.Get(), PanelId(active->id)) : nullptr;
+    const auto* active_before = active ? PanelGroup(before, PanelId(active->id)) : nullptr;
+    if (active_now && active_before && active_now->Selected() == PanelId(active->id) &&
+        !std::ranges::equal(active_now->Panels(), active_before->Panels())) Select(active);
+    else Select(newly_selected ? newly_selected : changed);
+  }
+}
+
 void WorkbenchActions::ToggleReadingMode(const Tab& tab) const {
-  const auto controller = tab->editor.Get();
-  if (!Available() || workspace->Selected() != tab || (!tab->source && !controller) || tab->Busy()) {
+  if (!Available() || workspace->Selected() != tab || !tab->source || tab->Busy()) {
     return;
   }
+  if (const auto& saved = tab->saved.Get(); saved && saved->plugin_preview) return;
   const bool read_only = !tab->IsReadOnly();
-  if (tab->source) {
-    tab->code_read_only = read_only;
-  } else {
-    controller->SetReadOnly(read_only);
-  }
+  tab->code_read_only = read_only;
   if (read_only && tab->find->replace_open) {
     tab->find.Update([](FindPanelState& find) {
       find.replace_open = false;
@@ -1203,7 +1403,7 @@ std::optional<OpenedDocument> WorkbenchActions::ActivateExisting(
         const auto existing = TabFolderLocation(tab, original->target);
         return existing.root == location.root && existing.path == location.path;
       };
-      if (SameFile(original->target, target) || same_location()) {
+      if (SameFile(original->target, target) || (original->target->package == target->package && same_location())) {
         if (target->directory && tab->attachments->directories.empty()) {
           tab->SetAttachmentDirectory(*target->directory);
         }
@@ -1214,7 +1414,7 @@ std::optional<OpenedDocument> WorkbenchActions::ActivateExisting(
           }
           Select(tab);
         } else if (owner->window && owner->window->IsOpen()) {
-          owner->selected = tab->id;
+          owner->SelectTab(tab);
           owner->drawer_open = false;
           owner->window->Activate();
           workspace->drawer_open = false;
@@ -1229,33 +1429,46 @@ std::optional<OpenedDocument> WorkbenchActions::ActivateExisting(
   return {};
 }
 
-Task<LoadedDocument> LoadDocument(Target target, const SettingsStore& settings, bool offer_lossy_copy = false) {
+Task<LoadedDocument> LoadDocument(Target target, const FolioState& folio) {
   if (!target->identity) {
     target->identity = co_await LocalIdentity(target->reference);
   }
-  auto read = co_await ReadDocument(target->reference, DocumentFormatFor(target->reference.Name(), settings));
-  if (!read.Succeeded()) {
-    co_return OpenFailure{target, read.Error().message};
+  DocumentSource source;
+  if (target->package || target->library) {
+    auto read = co_await ReadDocument(target->reference);
+    if (!read.Succeeded()) co_return OpenFailure{target, read.Error().message};
+    source = std::move(read.Value());
+  } else {
+#ifdef FREEIDE_HAS_PLUGINKIT
+    const auto format = FormatOf(target->Name());
+    if (const auto plugins = folio.file_plugins; plugins && format != DocumentFormat::Markdown && format != DocumentFormat::Json) {
+      try {
+        while (!plugins->ready.Get()) co_await Delay(10ms);
+        if (auto preview = co_await plugins->Open(target->reference)) {
+          co_return std::make_shared<const SavedDocument>(SavedDocument{
+              target, DocumentFormat::Source, StoreCode(std::move(*preview), "text"), {}, true});
+        }
+      } catch (const std::exception& error) {
+        co_return OpenFailure{target, error.what()};
+      }
+    }
+#endif
+    auto resolved = co_await ResolveFileOpen(target->reference);
+    if (!resolved.Succeeded()) co_return OpenFailure{target, resolved.Error().message};
+    if (!resolved.Value()) {
+      co_return OpenFailure{.target = target, .system_open = true};
+    }
+    source = std::move(*resolved.Value());
   }
-  auto source = std::move(read.Value());
-  const auto& codec = Codec(source.format);
-  auto imported = codec.Import(source.Text());
+  auto imported = Codec(source.format).Import(source.Text());
   if (imported.document && source.format == DocumentFormat::Source) {
-    const auto installed = settings.SyntaxFor(target->Name());
+    const auto installed = folio.settings->SyntaxFor(target->Name());
     const auto language = SourceLanguageFor(target->Name());
     imported.document = StoreCode(std::string(source.Text()), installed ? std::string_view(installed->name)
         : language.empty() ? std::string_view("text") : language);
   }
   if (!imported.document) {
     OpenFailure failure{target, {}, std::move(imported.issues)};
-    if (offer_lossy_copy && source.format == DocumentFormat::Markdown) {
-      // The offered copy must come from the same bytes that produced the diagnostics.
-      auto lossy = codec.Import(source.Text(), LossPolicy::AllowLoss);
-      if (lossy.document) {
-        failure.lossy_copy = std::move(lossy.document);
-        failure.issues = std::move(lossy.issues);
-      }
-    }
     co_return failure;
   }
   co_return std::make_shared<const SavedDocument>(
@@ -1266,6 +1479,7 @@ void SetRestoredDocument(const Tab& tab, std::shared_ptr<const SavedDocument> or
   tab->initial = original->snapshot;
   tab->opened_with_attachments = HasLocalAttachments(tab->initial);
   tab->saved = original;
+  if (original->plugin_preview) tab->initial_read_only = true;
   tab->SetSourceFromInitial();
   if (original->target->directory) {
     tab->SetAttachmentDirectory(*original->target->directory);
@@ -1279,14 +1493,15 @@ void SetRestoredDocument(const Tab& tab, std::shared_ptr<const SavedDocument> or
 }
 
 Task<OpenResult> WorkbenchActions::OpenTarget(Target target, const Entry& source_folder,
-                                             const std::vector<std::string>& relative) const {
+                                             const std::vector<std::string>& relative, bool document_package) const {
+  target->package = document_package;
   if (!target->identity) {
     target->identity = co_await LocalIdentity(target->reference);
   }
   if (auto opened = ActivateExisting(target, source_folder, relative)) {
     co_return *opened;
   }
-  auto loaded = co_await LoadDocument(target, *folio->settings, true);
+  auto loaded = co_await LoadDocument(target, *folio);
   if (auto* failure = std::get_if<OpenFailure>(&loaded)) {
     co_return std::move(*failure);
   }
@@ -1303,7 +1518,8 @@ Task<OpenResult> WorkbenchActions::OpenTarget(Target target, const Entry& source
       const auto& tabs = owner->tabs.Get();
       const auto match = std::ranges::find_if(tabs, [&](const Tab& tab) {
         const auto& pending = tab->unresolved.Get();
-        return pending && (pending->location.path == path->Path() ||
+        return pending && document_package == !pending->package.empty() &&
+            (pending->location.path == path->Path() ||
             (target->identity && pending->location.path == target->identity->Path()));
       });
       if (match != tabs.end()) {
@@ -1312,7 +1528,7 @@ Task<OpenResult> WorkbenchActions::OpenTarget(Target target, const Entry& source
         if (folder && !relative.empty()) {
           (*match)->source_relative = relative;
         }
-        owner->selected = (*match)->id;
+        owner->SelectTab(*match);
         owner->drawer_open = false;
         owner->window->Activate();
         folio->Persist(*owner, true);
@@ -1325,18 +1541,26 @@ Task<OpenResult> WorkbenchActions::OpenTarget(Target target, const Entry& source
 }
 
 Task<void> WorkbenchActions::OpenTargets(std::vector<Target> targets, Entry source_folder, RecentKind kind,
-                                          std::string recent_id, std::optional<LinkDestination> link) const {
+                                          std::string recent_id, std::optional<LinkDestination> link,
+                                          std::optional<DropHit> editor_drop, bool allow_system) const {
   static const std::vector<std::string> no_relative_path;
   std::shared_ptr<Workspace> last_owner;
   std::vector<OpenFailure> failures;
   for (const auto& target : targets) {
     try {
-      auto result = co_await OpenTarget(target, source_folder, link ? link->path : no_relative_path);
+      auto result = co_await OpenTarget(target, source_folder, link ? link->path : no_relative_path,
+                                        kind == RecentKind::Package);
       if (auto* opened = std::get_if<OpenedDocument>(&result)) {
         last_owner = std::move(opened->owner);
+        if (editor_drop && last_owner == workspace) {
+          workspace->DockTab(opened->tab, editor_drop->area.editor, editor_drop->placement);
+          Select(opened->tab);
+          editor_drop->area.editor = opened->tab->id;
+          editor_drop->placement = DockPlacement::TabAfter;
+        }
         if (link) {
-          opened->tab->pending_anchor = link->anchor;
-          opened->tab->status = std::string{};
+          opened->tab->pending_anchor = opened->tab->source ? std::nullopt : link->anchor;
+          Status(opened->tab, opened->tab->source && link->anchor ? StringVariant{l10n::linked_heading_missing} : StringVariant{});
         }
         const auto& recent_target = link ? opened->tab->saved.Get()->target : target;
         const bool package = kind == RecentKind::Package && recent_target->directory;
@@ -1345,7 +1569,14 @@ Task<void> WorkbenchActions::OpenTargets(std::vector<Target> targets, Entry sour
                           recent_target->library ? WorkspaceLocation{} : folio->Location(source),
                           kind, recent_target->library_id}, recent_target, {}});
       } else {
-        failures.push_back(std::get<OpenFailure>(std::move(result)));
+        auto failure = std::get<OpenFailure>(std::move(result));
+        if (failure.system_open) {
+          const auto local = target->reference.AsFile();
+          if (allow_system && !link && kind == RecentKind::File && local && OpenWithSystem(window, *local)) continue;
+          failure.message = resources->GetString(allow_system && !link && local
+              ? l10n::open_system_failed : l10n::open_unsupported_type);
+        }
+        failures.push_back(std::move(failure));
       }
     } catch (const std::exception& error) {
       failures.push_back({target, error.what()});
@@ -1531,25 +1762,95 @@ void WorkbenchActions::OpenActivated() const {
   folio->pending_files = std::vector<Target>{};
   Status({}, {});
   Launch(true, [self = *this, files = std::move(files)]() mutable -> Task<void> {
-    co_await self.OpenTargets(std::move(files));
+    co_await self.OpenTargets(std::move(files), {}, RecentKind::File, {}, {}, {}, false);
   });
 }
 
-#if defined(_WIN32)
-void WorkbenchActions::OpenDroppedPaths(std::vector<File> paths) const {
-  if (!Available() || workspace->restoring.Get()) return;
+Entry FindDropDirectory(const std::vector<Entry>& entries, std::uint64_t id) {
+  for (const auto& entry : entries) {
+    if (entry->id == id) return entry;
+    if (auto found = FindDropDirectory(entry->children.Get(), id)) return found;
+  }
+  return {};
+}
+
+bool WorkbenchActions::CanDrop() const {
+  return window.IsOpen() && !workspace->restoring.Get() && !workspace->palette_open && Available();
+}
+
+bool WorkbenchActions::HoverDrop(const DesktopDropPreview& preview) const {
+  if (!CanDrop()) {
+    workspace->drop_feedback = std::nullopt;
+    return false;
+  }
+  auto hit = workspace->drop_layout->Hit(preview.point);
+  if (hit && hit->area.kind == DropArea::Kind::Editor && preview.kind == DesktopDropKind::Folder) {
+    hit = workspace->drop_layout->Hit(preview.point, false);
+  }
+  workspace->drop_feedback = DropFeedback{preview, hit};
+  return hit.has_value();
+}
+
+bool WorkbenchActions::DropPaths(Point point, std::vector<File> paths) const {
+  workspace->drop_feedback = std::nullopt;
+  if (!CanDrop() || paths.empty()) return false;
+  const auto hit = workspace->drop_layout->Hit(point);
+  if (!hit) return false;
+  if (hit->area.kind == DropArea::Kind::Editor) {
+    tasks.Post([self = *this, paths = std::move(paths), hit = *hit]() mutable {
+      self.OpenDroppedPaths(std::move(paths), hit);
+    });
+    return true;
+  }
+  const auto folder = FindDropDirectory(workspace->folders.Get(), hit->area.directory);
+  if (!folder || !folder->directory || !folder->directory->CanWrite()) return false;
+  tasks.Post([self = *this, folder, paths = std::move(paths)]() mutable {
+    if (!self.CanDrop() || !folder->directory || !folder->directory->CanWrite()) return;
+    const auto destination = *folder->directory;
+    self.Status({}, {});
+    self.Launch(true, [self, folder, destination, paths = std::move(paths)]() -> Task<void> {
+      std::size_t copied = 0;
+      std::string error;
+      for (const auto& path : paths) {
+        const auto result = co_await CopyDroppedPath(destination, path);
+        if (result.Succeeded()) {
+          ++copied;
+        } else if (error.empty()) {
+          error = path.Name() + " — " + result.Error().message;
+        }
+      }
+      folder->expanded = true;
+      self.LoadFolder(folder);
+      if (error.empty()) {
+        self.Status({}, StringVariant::Format(l10n::drop_copy_done, copied));
+      } else {
+        self.Status({}, StringVariant::Format(l10n::drop_copy_partial, copied, error));
+      }
+    });
+  });
+  return true;
+}
+
+void WorkbenchActions::OpenDroppedPaths(std::vector<File> paths, DropHit hit) const {
+  if (!CanDrop()) return;
   Status({}, {});
-  Launch(true, [self = *this, paths = std::move(paths)]() -> Task<void> {
+  Launch(true, [self = *this, paths = std::move(paths), hit]() -> Task<void> {
     std::vector<Target> files;
     for (const auto& path : paths) {
       const auto info = co_await path.StatAsync();
       if (!info.Succeeded()) {
-        self.Status({}, path.Name() + ": " + info.Error().message);
+        self.Status({}, path.Name() + " — " + info.Error().message);
         continue;
       }
       const auto type = info.Value().type;
       if (type != FileType::Directory && type != FileType::File) continue;
+#if defined(_WIN32)
       const bool writable = co_await RunWorker(WindowsDropCanWrite, path, type);
+#elif defined(__linux__) && !defined(__ANDROID__)
+      const bool writable = co_await RunWorker(LinuxDropCanWrite, path, type);
+#else
+      const bool writable = false;
+#endif
       FileSource source(path, type, writable);
       if (type == FileType::Directory) {
         co_await self.OpenDirectory(std::move(source), OpenKind::Folder, {});
@@ -1557,10 +1858,9 @@ void WorkbenchActions::OpenDroppedPaths(std::vector<File> paths) const {
         files.push_back(std::make_shared<DocumentFile>(DocumentFile{std::move(source), {}, {}}));
       }
     }
-    if (!files.empty()) co_await self.OpenTargets(std::move(files));
+    if (!files.empty()) co_await self.OpenTargets(std::move(files), {}, RecentKind::File, {}, {}, hit);
   });
 }
-#endif
 
 Task<std::optional<FileSource>> OpenWorkspacePath(WorkspaceLocation location, FileType type) {
   if (location.path.empty()) {
@@ -1575,7 +1875,9 @@ Task<std::optional<FileSource>> OpenWorkspacePath(WorkspaceLocation location, Fi
 }
 
 Task<void> WorkbenchActions::FillRestoredTab(Tab tab, Target target, Entry folder) const {
-  auto loaded = co_await LoadDocument(std::move(target), *folio->settings);
+  const auto pending = tab->unresolved.Get();
+  target->package = pending && !pending->package.empty();
+  auto loaded = co_await LoadDocument(std::move(target), *folio);
   if (!tab->unresolved.Get() || std::ranges::find(workspace->tabs.Get(), tab) == workspace->tabs->end()) {
     co_return;
   }
@@ -1584,7 +1886,8 @@ Task<void> WorkbenchActions::FillRestoredTab(Tab tab, Target target, Entry folde
     folio->Persist(*workspace);
   } else {
     const auto& failure = std::get<OpenFailure>(loaded);
-    Status(tab, failure.message.empty() ? IssueMessage(failure.issues) : failure.message);
+    if (failure.system_open) Status(tab, l10n::open_unsupported_type);
+    else Status(tab, failure.message.empty() ? IssueMessage(failure.issues) : failure.message);
   }
 }
 
@@ -1718,7 +2021,7 @@ void WorkbenchActions::RelocateTab(Tab tab) const {
           DocumentFile{std::move(file.Value()), folder, {}}), {});
       co_return;
     }
-    const auto file = co_await self.picker->OpenFileAsync(DocumentFilter(*self.folio->settings));
+    const auto file = co_await self.picker->OpenFileAsync({});
     if (file) {
       co_await self.FillRestoredTab(tab, std::make_shared<DocumentFile>(DocumentFile{*file, {}, {}}), {});
     }
@@ -1766,7 +2069,8 @@ void WorkbenchActions::PickOpen(OpenRequest request) const {
 
 Task<void> WorkbenchActions::OpenPicked(OpenRequest request) const {
   if (request.kind == OpenKind::File || request.kind == OpenKind::Import) {
-    const auto file = co_await picker->OpenFileAsync(DocumentFilter(*folio->settings));
+    const auto filter = request.kind == OpenKind::File ? FilePickerFilter{} : DocumentFilter(*folio->settings);
+    const auto file = co_await picker->OpenFileAsync(filter);
     if (!file) {
       co_return;
     }
@@ -1778,9 +2082,9 @@ Task<void> WorkbenchActions::OpenPicked(OpenRequest request) const {
     if (const auto local = file->AsFile(); local && local->Parent()) {
       target->directory = FileSource(*local->Parent(), FileType::Directory, false);
     }
-    auto loaded = co_await LoadDocument(target, *folio->settings, true);
+    auto loaded = co_await LoadDocument(target, *folio);
     if (auto* failure = std::get_if<OpenFailure>(&loaded)) {
-      failure->import_parent = std::move(request.import_parent);
+      if (failure->system_open) failure->message = resources->GetString(l10n::open_unsupported_type);
       ShowOpenFailures({std::move(*failure)});
     } else {
       const auto& original = std::get<std::shared_ptr<const SavedDocument>>(loaded);
@@ -1931,8 +2235,7 @@ void WorkbenchActions::LoadFolder(Entry entry) const {
     std::vector<Entry> rows;
     for (auto& child : children.Value()) {
       auto name = child.Name();
-      if (name.empty() || (child.Type() != FileType::Directory &&
-          (child.Type() != FileType::File || !DocumentFormatFor(name, *self.folio->settings)))) {
+      if (name.empty() || (child.Type() != FileType::Directory && child.Type() != FileType::File)) {
         continue;
       }
       const auto existing = std::ranges::find_if(old_children, [&](const Entry& row) {
@@ -1972,41 +2275,8 @@ void WorkbenchActions::LoadFolder(Entry entry) const {
   });
 }
 
-void WorkbenchActions::PickImage(Tab tab, RichEditorController editor, ViewHandle focus, bool replace,
-                                bool inline_image) const {
-  if (!Available() || tab->Busy() || editor.IsReadOnly() || !tab->working_directory) {
-    return;
-  }
-  tab->operation = Operation::PickImage;
-  Launch(true, [self = *this, tab, editor, focus, replace, inline_image]() -> Task<void> {
-    const auto selected = co_await self.picker->OpenFileAsync({
-        .name = self.resources->GetString(l10n::png_jpeg_images), .extensions = {"png", "jpg", "jpeg"},
-        .content_types = {"image/png", "image/jpeg"},
-    });
-    if (selected) {
-      auto saved = co_await ImportImage(*tab->working_directory, *selected);
-      if (saved.Succeeded()) {
-        const ImageBlockData image{std::move(saved.Value()), selected->Name(), {}};
-        const auto command = replace ? EditorCommand{ReplaceImage{image.source}}
-            : inline_image ? EditorCommand{InsertInlineObject{InlineImage(image)}} : EditorCommand{InsertImage{image}};
-        self.Status(tab, editor.Execute(command) ? (replace ? l10n::image_replaced : l10n::image_inserted)
-                                                : l10n::select_image_or_paragraph);
-      } else {
-        self.Status(tab, saved.Error().message);
-      }
-    }
-    tab->operation = Operation::Idle;
-    if (self.workspace->selected.Get() == tab->id && !self.workspace->closing.Get()) {
-      self.tasks.Post([focus] { focus.RequestFocus(); });
-    }
-  }, [self = *this, tab](std::string error) {
-    tab->operation = Operation::Idle;
-    self.Status(tab, std::move(error));
-  });
-}
-
 void WorkbenchActions::LocateAttachments(Tab tab) const {
-  if (!Available() || tab->Busy()) {
+  if (!Available() || !tab || tab->source || tab->Busy()) {
     return;
   }
   tab->operation = Operation::LocateAttachments;
@@ -2023,20 +2293,26 @@ void WorkbenchActions::LocateAttachments(Tab tab) const {
   });
 }
 
-std::string NameForFormat(std::string name, DocumentFormat format, const SettingsStore* settings = nullptr) {
-  const auto existing = settings ? DocumentFormatFor(name, *settings) : FormatOf(name);
-  if (existing == format) {
-    return name;
-  }
-  if (existing) {
-    name.resize(name.rfind('.'));
-  }
-  return name + (format == DocumentFormat::Json ? ".json" : format == DocumentFormat::Source ? ".txt" : ".md");
+bool ValidChildName(std::string_view name) {
+  return !name.empty() && !name.ends_with('.') && !name.ends_with(' ') &&
+      name.find_first_of("\\/:*?\"<>|") == name.npos &&
+      std::ranges::none_of(name, [](unsigned char ch) { return ch < 32; });
 }
 
-std::string CopyName(std::string name, DocumentFormat format, const SettingsStore* settings = nullptr) {
-  auto copy = NameForFormat(std::move(name), format, settings);
-  copy.insert(copy.rfind('.'), "-copy");
+std::string NameForFormat(std::string name, DocumentFormat format) {
+  if (format == DocumentFormat::Source || FormatOf(name) == format) {
+    return name;
+  }
+  if (FormatOf(name)) {
+    name.resize(name.rfind('.'));
+  }
+  return name + (format == DocumentFormat::Json ? ".json" : ".md");
+}
+
+std::string CopyName(std::string name, DocumentFormat format) {
+  auto copy = NameForFormat(std::move(name), format);
+  const auto extension = copy.rfind('.');
+  copy.insert(extension == 0 || extension == copy.npos ? copy.size() : extension, "-copy");
   return copy;
 }
 
@@ -2059,16 +2335,15 @@ auto SubmitDialog(Prepare prepare, std::optional<TaskScope> text_input_tasks = {
 [[huxerui::composable]]
 View OutputDialog(DialogContext context, StringVariant title, std::string name, DocumentFormat preferred,
                   std::string message, StringVariant action_label,
-                  std::function<void(DocumentFormat, std::string)> action, std::function<void()> cancel,
-                  std::shared_ptr<SettingsStore> settings) {
+                  std::function<void(DocumentFormat, std::string)> action, std::function<void()> cancel) {
   const auto& theme = UseTheme();
   const auto tasks = UseTaskScope();
   const auto format = UseState(preferred);
-  const auto filename = UseState(TextEditingValue::FromText(NameForFormat(std::move(name), preferred, settings.get())));
-  const auto choose = [format, filename, settings](DocumentFormat next) {
+  const auto filename = UseState(TextEditingValue::FromText(NameForFormat(std::move(name), preferred)));
+  const auto choose = [format, filename](DocumentFormat next) {
     if (next != format.Get()) {
       format = next;
-      filename = TextEditingValue::FromText(NameForFormat(filename->text, next, settings.get()));
+      filename = TextEditingValue::FromText(NameForFormat(filename->text, next));
     }
   };
   const auto format_button = [&](StringVariant label, DocumentFormat value) {
@@ -2078,11 +2353,8 @@ View OutputDialog(DialogContext context, StringVariant title, std::string name, 
         Foreground(selected ? theme.colors.on_primary_container : theme.colors.on_surface),
         Semantics{.selected = selected});
   };
-  const auto valid_name = [settings](const std::string& name, DocumentFormat format) {
-    if (format != DocumentFormat::Source || FormatOf(name)) return ValidDocumentName(name, format);
-    const auto suffix = name.rfind('.');
-    return DocumentFormatFor(name, *settings) == format && suffix != name.npos && suffix != 0 &&
-        ValidDocumentName(name.substr(0, suffix) + ".txt", format);
+  const auto valid_name = [](const std::string& name, DocumentFormat format) {
+    return format == DocumentFormat::Source ? ValidChildName(name) : ValidDocumentName(name, format);
   };
   const bool valid = !filename->composition && valid_name(filename->text, format.Get());
   const auto prepare = [context, format, filename, action, valid_name]() -> DialogSubmission {
@@ -2100,10 +2372,9 @@ View OutputDialog(DialogContext context, StringVariant title, std::string name, 
   return DialogPanel(Column {
     Text(std::move(title), TextRole::Title),
     message.empty() ? View{} : Text(std::move(message)).With(Foreground(theme.colors.on_surface_variant)),
-    Flow {
+    preferred == DocumentFormat::Source ? View{} : Flow {
+      format_button("Markdown", DocumentFormat::Markdown),
       format_button("RichEditor JSON", DocumentFormat::Json),
-      preferred == DocumentFormat::Source ? format_button("Source", DocumentFormat::Source)
-          : format_button("Markdown", DocumentFormat::Markdown),
     }.With(Spacing(6.0F)),
     TextField(filename).Label(l10n::file_name).Variant(TextFieldVariant::Outlined)
         .OnChanged([filename](const TextEditingValue& next) { filename = next; })
@@ -2161,6 +2432,225 @@ void WorkbenchActions::ShowChoices(StringVariant title, StringVariant message, s
   }}, {.dismiss_on_outside_press = false, .dismiss_on_cancel = dismiss_on_cancel});
 }
 
+#ifdef FREEIDE_HAS_PLUGINKIT
+[[huxerui::composable]]
+View PluginsPage(DialogContext context, WorkbenchActions actions) {
+  const auto& theme = UseTheme();
+  const auto tasks = actions.application_tasks;
+  const auto message = UseState(std::string{});
+  const auto plugins = actions.folio->file_plugins;
+  const bool ready = plugins && plugins->ready.Get();
+  using Work = FilePlugins::PackageWork;
+  const auto work = plugins ? plugins->package_work.Get() : Work::Idle;
+  const bool busy = work != Work::Idle;
+  Views rows;
+  if (busy) {
+    rows.Add(Text(work == Work::Inspecting ? l10n::plugins_inspecting :
+        work == Work::Installing ? l10n::plugins_installing : l10n::working));
+    rows.Add(ProgressBar());
+  }
+  if (ready) {
+    const auto& entries = plugins->Catalog();
+    if (entries.empty()) rows.Add(Text(l10n::plugins_empty));
+    for (const auto& entry : entries) {
+      const auto id = entry.package.id;
+      const auto digest = entry.package.digest;
+      rows.Add(Row {
+        Column {Text(id, TextRole::Label), Text(entry.package.version, TextRole::Body)}
+            .With(Grow(), Spacing(3.0F)),
+        Button(entry.enabled ? l10n::plugins_disable : l10n::plugins_enable)
+            .OnClick([tasks, plugins, message, id, enabled = entry.enabled] {
+              if (plugins->package_work.Get() != Work::Idle) return;
+              plugins->package_work = Work::Changing;
+              message = std::string{};
+              tasks.Launch([plugins, message, id, enabled]() -> Task<void> {
+                try {
+                  co_await plugins->SetEnabled(id, !enabled);
+                } catch (const std::exception& error) {
+                  message = error.what();
+                }
+                plugins->package_work = Work::Idle;
+              });
+            }).With(Enabled(!busy)),
+        Button(l10n::plugins_remove).OnClick([context, actions, plugins, id, digest] {
+          if (!context.Dismiss()) return;
+          actions.tasks.Post([actions, plugins, id, digest] {
+            actions.ConfirmRemovePlugin(plugins, id, digest);
+          });
+        }).With(Enabled(!busy)),
+      }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)).Key(id));
+    }
+  }
+  const auto error = message->empty() ? (plugins ? (ready ? plugins->startup_error : std::string{})
+                                               : actions.folio->file_plugins_error) : message.Get();
+  if (!error.empty()) rows.Add(Text(error).With(Foreground(theme.colors.error)));
+  else if (!ready) rows.Add(Text(plugins ? l10n::working : l10n::plugins_unavailable));
+  return Column {
+    Row{Text(l10n::plugins_title, TextRole::Label).With(Grow()),
+        Button(l10n::plugins_install).OnClick([context, actions] {
+          if (context.Dismiss()) actions.tasks.Post([actions] { actions.PickPlugin(); });
+        }).With(Enabled(ready && !busy && actions.picker->CanOpenDirectories()))}
+        .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+    Column{std::move(rows)}.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+  }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+void WorkbenchActions::ShowPlugins() const {
+  ShowSettings("plugins-options");
+}
+
+#ifdef __ANDROID__
+namespace {
+
+struct PluginImportFolder {
+  File path;
+  TaskScope tasks;
+
+  ~PluginImportFolder() {
+    try {
+      tasks.Launch([path = path]() -> Task<void> { (void)co_await path.DeleteRecursivelyAsync(); });
+    } catch (const std::logic_error&) {
+      // The application's temporary directory can be reclaimed after shutdown.
+    }
+  }
+};
+
+Task<void> CopyPluginDirectory(FileReference source, File target, unsigned depth,
+                               std::size_t& entries, std::size_t& remaining_bytes) {
+  if (depth > 24) throw std::runtime_error("Plugin package has too many nested folders");
+  const auto children = co_await source.ListChildrenAsync();
+  if (!children.Succeeded()) throw std::runtime_error(children.Error().message);
+  if (!(co_await target.CreateDirectoriesAsync())) throw std::runtime_error("Could not stage plugin folder");
+  std::set<std::string> names;
+  for (const auto& child : children.Value()) {
+    const auto name = child.Name();
+    if (++entries > 8192 || name.empty() || name == "." || name == ".." ||
+        name.find_first_of("/\\:") != std::string::npos || name.find('\0') != std::string::npos ||
+        !names.insert(name).second) {
+      throw std::runtime_error("Invalid entry in plugin package");
+    }
+    if (depth == 0 && name != "plugin.json" && name != "plugin.so" && name != "resources") continue;
+    const auto destination = target.Child(name);
+    if (child.Type() == FileType::Directory) {
+      co_await CopyPluginDirectory(child, destination, depth + 1, entries, remaining_bytes);
+    } else if (child.Type() == FileType::File) {
+      auto input = co_await child.OpenReadAsync();
+      if (!input.Succeeded()) throw std::runtime_error(input.Error().message);
+      auto output = co_await destination.OpenWriteAsync();
+      if (!output.Succeeded()) throw std::runtime_error(output.Error().message);
+      for (;;) {
+        auto chunk = co_await input.Value().ReadAsync(64 * 1024);
+        if (!chunk.Succeeded()) throw std::runtime_error(chunk.Error().message);
+        const auto count = chunk.Value().size();
+        if (count == 0) break;
+        if (count > remaining_bytes) throw std::runtime_error("Plugin package exceeds 128 MB");
+        remaining_bytes -= count;
+        const auto written = co_await output.Value().WriteAsync(std::move(chunk.Value()));
+        if (!written.Succeeded()) throw std::runtime_error(written.Error().message);
+      }
+      const auto closed = co_await output.Value().CloseAsync();
+      if (!closed.Succeeded()) throw std::runtime_error(closed.Error().message);
+    } else {
+      throw std::runtime_error("Unsupported entry in plugin package");
+    }
+  }
+}
+
+} // namespace
+#endif
+
+void WorkbenchActions::PickPlugin() const {
+  const auto plugins = folio->file_plugins;
+  using Work = FilePlugins::PackageWork;
+  if (!Available() || !plugins || !plugins->ready.Get() || plugins->package_work.Get() != Work::Idle) return;
+  Launch(true, [self = *this, plugins]() -> Task<void> {
+    const auto directory = co_await self.picker->OpenDirectoryAsync();
+    if (!directory) {
+      self.tasks.Post([self] { self.ShowPlugins(); });
+      co_return;
+    }
+    if (plugins->package_work.Get() != Work::Idle) co_return;
+    plugins->package_work = Work::Inspecting;
+    struct ResetInspection {
+      std::shared_ptr<FilePlugins> plugins;
+      ~ResetInspection() { plugins->package_work = Work::Idle; }
+    } reset{plugins};
+    auto local = directory->AsFile();
+    std::shared_ptr<void> staged;
+#ifdef __ANDROID__
+    if (!local && self.folio->temporary_directory) {
+      auto path = self.folio->temporary_directory->Child(UniqueName("freeide-plugin-import-"));
+      staged = std::make_shared<PluginImportFolder>(path, self.application_tasks);
+      std::size_t entries = 0;
+      std::size_t remaining_bytes = 128 * 1024 * 1024;
+      co_await CopyPluginDirectory(*directory, path, 0, entries, remaining_bytes);
+      local = std::move(path);
+    }
+#endif
+    if (!local) throw std::runtime_error(self.resources->GetString(l10n::plugins_local_folder));
+    using huxerui::pluginkit::PluginManager;
+    const auto info = co_await RunWorker([](File path) {
+      auto package = PluginManager::InspectPackage(path);
+      ValidateFilePlugin(package);
+      return package;
+    }, *local);
+    const auto summary = info.id + "  " + info.version + "\nSHA-256  " + info.digest + "\n\n" +
+        self.resources->GetString(l10n::plugins_native_notice);
+    self.ShowChoices(l10n::plugins_install, summary, {
+        {l10n::cancel, [self] { self.ShowPlugins(); }},
+        {l10n::plugins_install, [self, plugins, staged, path = *local, digest = info.digest] {
+          if (plugins->package_work.Get() != Work::Idle) return;
+          plugins->package_work = Work::Installing;
+          self.ShowPlugins();
+          // The application owns the approved write even if this dialog closes.
+          self.application_tasks.Launch([plugins, staged, path, digest]() -> Task<void> {
+            plugins->startup_error.clear();
+            try {
+              co_await plugins->Install(path, digest);
+            } catch (const std::exception& error) {
+              plugins->startup_error = error.what();
+            }
+            plugins->package_work = Work::Idle;
+          });
+        }, ChoiceTone::Primary},
+    });
+  }, [self = *this](std::string error) {
+    self.ShowChoices(l10n::plugins_title, std::move(error), {{l10n::close, [self] { self.ShowPlugins(); }}});
+  });
+}
+
+void WorkbenchActions::ConfirmRemovePlugin(std::shared_ptr<FilePlugins> plugins, std::string id,
+                                           std::string digest) const {
+  ShowChoices(l10n::plugins_remove, id, {
+      {l10n::cancel, [self = *this] { self.ShowPlugins(); }},
+      {l10n::plugins_remove, [self = *this, plugins, id, digest] {
+        if (plugins->package_work.Get() != FilePlugins::PackageWork::Idle) return;
+        plugins->package_work = FilePlugins::PackageWork::Changing;
+        self.ShowPlugins();
+        self.application_tasks.Launch([plugins, id, digest]() -> Task<void> {
+          plugins->startup_error.clear();
+          try {
+            co_await plugins->Uninstall(id, digest);
+          } catch (const std::exception& error) {
+            plugins->startup_error = error.what();
+          }
+          plugins->package_work = FilePlugins::PackageWork::Idle;
+        });
+      }, ChoiceTone::Destructive},
+  });
+}
+#endif
+
+void WorkbenchActions::ShowSettings(std::string page) const {
+  if (!Available()) return;
+  std::vector<NavigationPage> extra;
+#ifdef FREEIDE_HAS_PLUGINKIT
+  extra.push_back({"plugins-options", l10n::plugins_title, {l10n::plugins_install, "Material Icon Theme", "PluginKit"},
+      [actions = *this](DialogContext context) { return PluginsPage(context, actions); }});
+#endif
+  dialog.Show(SettingsDialog, std::move(extra), std::move(page));
+}
+
 void WorkbenchActions::ShowOpenFailures(std::vector<OpenFailure> failures) const {
   std::string message;
   for (const auto& failure : failures) {
@@ -2185,37 +2675,12 @@ void WorkbenchActions::ShowOpenFailures(std::vector<OpenFailure> failures) const
         message += " (" + resources->GetString(StringVariant::Format(l10n::source_block, path)) + ")";
       }
     }
-    if (failure.lossy_copy && failures.size() > 1) {
-      message += "\n" + resources->GetString(l10n::lossy_copy_available);
-    }
   }
-  const auto finish = [self = *this] {
+  ShowChoices(l10n::open_document_failed, std::move(message), {{l10n::cancel, [self = *this] {
     self.workspace->showing_open_issues = false;
     self.ContinueClose();
-  };
-  std::vector<Choice> choices{{l10n::cancel, finish}};
-  std::erase_if(failures, [](const OpenFailure& failure) { return !failure.lossy_copy; });
-  if (!failures.empty()) {
-    StringVariant label = l10n::open_lossy_copy;
-    if (failures.size() > 1) {
-      label = StringVariant::Format(l10n::open_lossy_copies, failures.size());
-    }
-    choices.push_back({std::move(label), [self = *this, finish, copies = std::move(failures)] {
-      for (const auto& copy : copies) {
-        self.AddTab(CopyName(copy.target->reference.Name(), DocumentFormat::Markdown),
-                    *copy.lossy_copy, {}, {}, copy.target->directory, copy.import_parent);
-      }
-      finish();
-    }, ChoiceTone::Primary});
-  }
-  ShowChoices(l10n::open_document_failed, std::move(message), std::move(choices));
+  }}});
   workspace->showing_open_issues = true;
-}
-
-bool ValidChildName(std::string_view name) {
-  return !name.empty() && !name.ends_with('.') && !name.ends_with(' ') &&
-      name.find_first_of("\\/:*?\"<>|") == name.npos &&
-      std::ranges::none_of(name, [](unsigned char ch) { return ch < 32; });
 }
 
 StringVariant LibraryWriteMessage(LibraryWriteResult result) {
@@ -2515,15 +2980,14 @@ View NewChildDialog(DialogContext context, ChildKind kind, std::string folder, s
   const auto tasks = UseTaskScope();
   const bool file = kind == ChildKind::File;
   auto initial = TextEditingValue::FromText(name.empty()
-      ? (file ? UseString(l10n::untitled) + ".md" : UseString(l10n::new_folder)) : name);
+      ? (file ? UseString(l10n::untitled) + ".txt" : UseString(l10n::new_folder)) : name);
   initial.selection.anchor = 0;
   const auto value = UseState(std::move(initial));
-  const auto child_name = [file](const TextEditingValue& field) -> std::optional<std::string> {
+  const auto child_name = [](const TextEditingValue& field) -> std::optional<std::string> {
     if (field.composition || !ValidChildName(field.text)) {
       return {};
     }
-    auto candidate = file && !FormatOf(field.text) ? field.text + ".md" : field.text;
-    return !file || ValidDocumentName(candidate, *FormatOf(candidate)) ? std::optional(std::move(candidate)) : std::nullopt;
+    return field.text;
   };
   const auto prepare = [context, create, value, child_name]() -> DialogSubmission {
     auto candidate = child_name(value.Get());
@@ -2617,10 +3081,8 @@ Task<IoResult<FileSource>> CreateNamedFolder(FileSource parent, const std::strin
 }
 
 Task<IoResult<FileSource>> CreateEmptyFile(FileSource parent, const std::string& name, std::optional<File> temporary) {
-  auto encoded = Codec(*FormatOf(name)).Export(RichDocument{});
-  if (!encoded.text) {
-    co_return IoResult<FileSource>::Failure({IoErrorCode::Io, "Could not prepare the new document"});
-  }
+  // JSON starts as a regular empty object. All other new files start empty.
+  const std::string text = FormatOf(name) == DocumentFormat::Json ? "{}\n" : "";
 #if !defined(__EMSCRIPTEN__)
   if (!parent.Reference()) {
     co_return co_await RunWorker([](File file, const std::string& text) -> IoResult<FileSource> {
@@ -2633,14 +3095,14 @@ Task<IoResult<FileSource>> CreateEmptyFile(FileSource parent, const std::string&
       const auto closed = output.Value().Close();
       if (!closed.Succeeded()) return IoResult<FileSource>::Failure(closed.Error());
       return IoResult<FileSource>::Success(FileSource(std::move(file), FileType::File, true));
-    }, parent.AsFile()->Child(name), std::move(*encoded.text));
+    }, parent.AsFile()->Child(name), text);
   }
 #endif
   if (!temporary) {
     co_return IoResult<FileSource>::Failure({IoErrorCode::Io, "Temporary storage is unavailable"});
   }
   const auto staged = temporary->Child(UniqueName("folio-new-"));
-  if (!(co_await temporary->CreateDirectoriesAsync()) || !(co_await staged.WriteStringAsync(*encoded.text))) {
+  if (!(co_await temporary->CreateDirectoriesAsync()) || !(co_await staged.WriteStringAsync(text))) {
     (void)co_await staged.DeleteAsync();
     co_return IoResult<FileSource>::Failure({IoErrorCode::Io, "Could not prepare the new document"});
   }
@@ -2727,9 +3189,14 @@ void WorkbenchActions::MarkSaved(const Save& request, Target target, SavePayload
     request->tab->source_folder = nullptr;
     request->tab->source_relative.clear();
   }
+  const bool was_plugin_preview = original && original->plugin_preview;
   request->tab->saved = std::make_shared<const SavedDocument>(SavedDocument{
       target, payload.format, std::move(payload.snapshot), Bytes(bytes.begin(), bytes.end()),
   });
+  if (was_plugin_preview) {
+    request->tab->initial_read_only = false;
+    request->tab->code_read_only = false;
+  }
   if (target->directory) {
     request->tab->BindAttachmentDirectory(*target->directory);
   }
@@ -2757,15 +3224,18 @@ void WorkbenchActions::ChooseOutput(Save request, WriteKind kind, DocumentFormat
   const auto title = kind == WriteKind::Export ? l10n::export_copy : l10n::save_as;
   const auto action = kind == WriteKind::Export ? l10n::export_copy_menu : l10n::choose_folder_and_save;
   auto name = request->tab->Name();
+  if (preferred == DocumentFormat::Source && !request->tab->saved.Get() && name.find('.') == name.npos) {
+    name += ".txt";
+  }
   if (kind == WriteKind::Export) {
-    name = CopyName(std::move(name), preferred, folio->settings.get());
+    name = CopyName(std::move(name), preferred);
   }
   dialog.Show(DialogFactory{[self = *this, request, kind, preferred, message = std::move(message),
                              title, action, name = std::move(name), cancel](DialogContext context) {
     return OutputDialog(context, title, name, preferred, message, action,
                         [self, request, kind](DocumentFormat format, std::string name) {
                           self.PrepareOutput(request, kind, format, std::move(name));
-                        }, cancel, self.folio->settings);
+                        }, cancel);
   }}, {.dismiss_on_outside_press = false, .dismiss_on_cancel = false});
 }
 
@@ -2829,7 +3299,9 @@ void WorkbenchActions::WriteNew(Save request, WriteKind kind, std::string name, 
     return;
   }
   const auto temporary = *request->tab->working_directory->Parent();
-  const auto staged = temporary.Child(UniqueName("folio-output-") + name.substr(name.rfind('.')));
+  const auto extension = name.rfind('.');
+  const auto suffix = extension == name.npos || extension == 0 ? std::string{} : name.substr(extension);
+  const auto staged = temporary.Child(UniqueName("folio-output-") + suffix);
   const auto failed = [self = *this, request, staged](std::string message) {
     (void)staged.Delete();
     self.Status(request->tab, std::move(message));
@@ -2845,7 +3317,7 @@ void WorkbenchActions::WriteNew(Save request, WriteKind kind, std::string name, 
     const SaveFileOptions options{
         .suggested_name = name,
         .filter = payload.format == DocumentFormat::Source
-            ? FilePickerFilter{.name = "Source", .extensions = {name.substr(name.rfind('.') + 1)}, .content_types = {"text/plain"}}
+            ? (suffix.empty() ? FilePickerFilter{} : FilePickerFilter{.name = "Source", .extensions = {suffix.substr(1)}})
             : markdown ? FilePickerFilter{.name = "Markdown", .extensions = {"md", "markdown"},
                                                .content_types = {"text/markdown"}}
                            : FilePickerFilter{.name = "RichEditor JSON", .extensions = {"json"},
@@ -2892,6 +3364,10 @@ void WorkbenchActions::WriteNew(Save request, WriteKind kind, std::string name, 
 
 void WorkbenchActions::SaveOriginal(Save request) const {
   const auto original = request->tab->saved.Get();
+  if (original && original->plugin_preview) {
+    FinishSave(request, false);
+    return;
+  }
   if (!original) {
     if (folio->library) {
       SaveToLibrary(request);
@@ -3142,11 +3618,19 @@ void WorkbenchActions::FinishClose() const {
     if (found != tabs.end()) {
       tabs.erase(found);
       workspace->tabs = tabs;
+      const auto panel = PanelId(tab->id);
+      const auto before = workspace->editors.Get();
+      const auto* group = PanelGroup(before, panel);
+      auto next = before.Remove(panel);
+      auto replacement = group ? FirstSelectedPanel(group->Remove(panel)) : std::string{};
+      if (replacement.empty()) replacement = FirstSelectedPanel(next);
+      workspace->editors = std::move(next);
       if (workspace->selected.Get() == tab->id) {
         if (tabs.empty()) {
           workspace->selected = 0;
         } else {
-          Select(tabs[std::min(index, tabs.size() - 1)]);
+          const auto preferred = workspace->Panel(replacement);
+          Select(preferred ? preferred : tabs[std::min(index, tabs.size() - 1)]);
         }
       }
       if (const auto& directory = tab->working_directory) {
@@ -3206,7 +3690,6 @@ View CodeDocumentPage(WorkbenchActions actions, Tab tab, bool active) {
   const auto focus = UseViewHandle();
   const auto document_state = UseState(std::optional<ce::Document>{});
   if (!document_state.Get()) document_state = ce::Document(tab->code_text.Get().value_or(tab->source->first));
-  Lifecycle([tab, focus] { tab->editor_focus = focus; }, focus);
   const bool available = active && !actions.workspace->closing.Get() && tab->operation.Get() != Operation::Delete;
   return SourceEditorPane(editor, {
       .document = *document_state.Get(),
@@ -3225,16 +3708,14 @@ View CodeDocumentPage(WorkbenchActions actions, Tab tab, bool active) {
 View DocumentPage(WorkbenchActions actions, Tab tab, bool active) {
   const auto editor = UseRichEditor(tab->initial);
   const auto focus = UseViewHandle();
-  Lifecycle([tab, editor, focus] {
-    editor.SetReadOnly(tab->initial_read_only);
+  Lifecycle([tab, editor] {
+    editor.SetReadOnly(true);
     tab->editor = editor;
-    tab->editor_focus = focus;
-  }, editor, focus);
+  }, editor);
   TrackReadingPosition(actions, tab, editor, active);
   const auto& attachments = tab->attachments.Get();
   const auto operation = tab->operation.Get();
-  const bool available = active && !actions.workspace->closing.Get() && operation != Operation::PickImage &&
-      operation != Operation::Delete;
+  const bool available = active && !actions.workspace->closing.Get() && operation != Operation::Delete;
   const bool needs_attachments = active && tab->opened_with_attachments && attachments.directories.empty();
   View notice;
   if (needs_attachments) {
@@ -3255,18 +3736,60 @@ View DocumentPage(WorkbenchActions actions, Tab tab, bool active) {
         .focus = focus,
         .active = active,
         .available = available,
-        .can_pick_images = tab->working_directory && actions.picker->CanOpenFiles() &&
-            actions.Available() && !tab->Busy(),
-        .pick_image = [actions, tab, editor](ViewHandle focus, bool replace, bool inline_image) {
-          actions.PickImage(tab, editor, focus, replace, inline_image);
-        },
+        .can_pick_images = false,
         .open_document_link = [actions, tab](DocumentLink link) { actions.FollowDocumentLink(tab, std::move(link)); },
     }).Key("editor-pane").With(Grow()),
   }.With(CrossAlign(CrossAxisAlignment::Stretch));
 }
 
+const ImageResource& FileIcon(const FolioState& folio, std::string_view name, bool code = false) {
+#ifdef FREEIDE_HAS_PLUGINKIT
+  if (const auto& plugins = folio.file_plugins) {
+    const auto icon = plugins->Icon(name);
+    if (icon == "text") return app::images::file_text;
+    if (icon == "code") return app::images::code_block;
+    if (icon == "image") return app::images::image_block;
+    if (icon == "archive") return app::images::archive_file;
+    if (icon == "data") return app::images::table_grid;
+  }
+#endif
+  return code ? app::images::code_block : app::images::file_text;
+}
+
 View Glyph(const ImageResource& icon, Color color, float size = control_icon_size) {
   return Image(icon).Tint(color).With(Frame{.width = size, .height = size}, Semantics{.hidden = true});
+}
+
+// Preserve the theme's original colors. Only the built-in glyphs are tinted.
+View NamedIcon(const FolioState& folio, const std::string& name, Color tint, bool light,
+               float size = control_icon_size, std::string relative_path = {},
+               std::string language = {}, bool folder = false, bool expanded = false, bool root = false) {
+#ifdef FREEIDE_HAS_PLUGINKIT
+  if (const auto& plugins = folio.file_plugins) {
+    if (auto icon = plugins->ThemedIcon({name, std::move(relative_path), language, folder, expanded, root, light})) {
+      return Image(std::move(*icon)).With(Frame{.width = size, .height = size}, Semantics{.hidden = true});
+    }
+  }
+#endif
+  const auto& fallback = folder ? (expanded ? app::images::folder_open : app::images::folder)
+                                : FileIcon(folio, name, !language.empty());
+  return Glyph(fallback, tint, size);
+}
+
+std::string IconPath(const std::vector<std::string>& components) {
+  std::string path;
+  for (const auto& component : components) {
+    if (!path.empty()) path += '/';
+    path += component;
+  }
+  return path;
+}
+
+std::string IconLanguage(std::string_view name, std::string code_language = {}) {
+  if (!code_language.empty() && code_language != "text") return code_language;
+  const auto language = SourceLanguageFor(name);
+  if (language == "text") return code_language;
+  return std::string(language);
 }
 
 View ClickableRow(View row, const ThemeSpec& theme, Semantics semantics, std::function<void()> activate) {
@@ -3279,7 +3802,7 @@ View ClickableRow(View row, const ThemeSpec& theme, Semantics semantics, std::fu
 View OpenRow(const WorkbenchActions& actions, const ThemeSpec& theme, OpenKind kind) {
   const bool file = kind == OpenKind::File;
   StringVariant label = file ? l10n::open_file_menu : l10n::open_folder_menu;
-  const auto detail = file ? StringVariant{"Source, Markdown, JSON"}
+  const auto detail = file ? StringVariant{l10n::open_file_description}
       : actions.picker->CanOpenDirectories(true) ? StringVariant{l10n::browse_edit_folder}
                                                 : StringVariant{l10n::browse_folder};
   const bool enabled = file ? actions.CanExecute(FolioCommand::OpenFile)
@@ -3292,7 +3815,7 @@ View OpenRow(const WorkbenchActions& actions, const ThemeSpec& theme, OpenKind k
               CornerRadius(theme.shapes.extra_small)),
     Column {
       Text(label, TextRole::Label),
-      Text(detail, TextRole::Label).With(FontSize(11.0F), Foreground(colors.on_surface_variant)),
+      Text(detail, TextRole::Label).With(FontSize(11.0F * UiFontScale(theme)), Foreground(colors.on_surface_variant)),
     }.With(Grow(), Spacing(1.0F)),
     Glyph(app::images::chevron_right, colors.on_surface_variant, 13.0F),
   }.With(Frame{.min_height = 51.0F}, Padding(EdgeInsets::Symmetric(5.0F, 3.0F)), Spacing(9.0F),
@@ -3340,32 +3863,256 @@ View EmptyWorkspace(const WorkbenchActions& actions, const ThemeSpec& theme) {
                               MainAlign(MainAxisAlignment::Center), CrossAlign(CrossAxisAlignment::Center));
 }
 
+constexpr float file_tab_width = 176.0F;
+constexpr float file_tab_gap = 1.0F;
+
+[[huxerui::composable]]
+View TabDragCard(std::string name, std::string parent, bool code, bool dirty) {
+  const auto& theme = UseTheme();
+  const auto& colors = theme.colors;
+  const auto font = Font::FromFamily(theme.typography.family, theme.typography.body_small).WithWeight(FontWeight::Medium);
+  return Column {
+    Row{}.With(Frame{.height = 2.0F}, Background(colors.primary)),
+    Row {
+      Glyph(code ? app::images::code_block : app::images::file_text, code ? colors.primary : colors.on_surface, 14.0F),
+      EllipsizedLabel(std::move(name), colors.on_surface, {}, font).With(Grow()),
+      parent.empty() ? View{} : EllipsizedLabel(std::move(parent), colors.on_surface_variant, {}, font)
+          .With(Frame{.width = 48.0F}),
+      Stack {
+        dirty ? Row{}.With(Frame{.width = 7.0F, .height = 7.0F}, CornerRadius(4.0F),
+                          Background(PendingEditsColor(theme.brightness)))
+              : Glyph(app::images::close, colors.on_surface_variant, 13.0F),
+      }.With(Frame{.width = 24.0F, .height = 28.0F}, Align(HorizontalAlignment::Center, VerticalAlignment::Center)),
+    }.With(Frame{.height = 32.0F}, Padding(EdgeInsets::Symmetric(6.0F, 0.0F)),
+           Spacing(5.0F), CrossAlign(CrossAxisAlignment::Center)),
+  }.With(Frame{.width = file_tab_width}, Background(colors.surface), Border{colors.outline, 1.0F},
+         CornerRadius(4.0F), ClipChildren(), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+[[huxerui::composable]]
+View FileTab(WorkbenchActions actions, Tab tab, bool selected, bool active_group, std::string parent_label) {
+  const auto& theme = UseTheme();
+  const auto& colors = theme.colors;
+  const auto hovered = UseState(false);
+  const auto name = tab->Name();
+  const auto& saved = tab->saved.Get();
+  const auto tooltip = saved ? LocationLabel(*saved->target) : name;
+  const bool dirty = tab->Dirty();
+  const auto foreground = selected || hovered.Get() ? colors.on_surface : colors.on_surface_variant;
+  const auto background = selected ? colors.surface
+      : hovered.Get() ? colors.surface_container_high : colors.surface_container_low;
+  const auto font = Font::FromFamily(theme.typography.family, theme.typography.body_small)
+      .WithWeight(selected ? FontWeight::Medium : FontWeight::Regular);
+  const auto label = dirty ? StringVariant::Format(l10n::unsaved_document, name) : StringVariant{name};
+  const auto close_label = StringVariant::Format(l10n::close_document, name);
+  auto icon_style = UseEnvironment<IconButtonStyle>();
+  icon_style.icon_size = 13.0F;
+  icon_style.minimum_interactive_size = 24.0F;
+  icon_style.state_layer_size = 22.0F;
+  const bool dragging = actions.folio->dragging_tab.Get() == tab->id;
+  const bool show_close = selected || hovered.Get();
+  auto indication = theme.interactions.indication;
+  indication.geometry = {};
+  if (!indication.ripple) {
+    auto color = colors.primary;
+    color.alpha = 0.24F;
+    indication.ripple = RippleEffect{.color = color};
+  }
+  auto select = Row {
+    NamedIcon(*actions.folio, name, tab->source ? colors.primary : foreground, theme.brightness == ThemeBrightness::Light,
+              14.0F, saved ? IconPath(TabFolderLocation(tab, saved->target).path) : std::string{},
+              IconLanguage(name, tab->source ? tab->source->second : std::string{})),
+    EllipsizedLabel(name, foreground, {}, font).With(Grow()),
+    parent_label.empty() ? View{} : EllipsizedLabel(std::move(parent_label), colors.on_surface_variant, {}, font)
+        .With(Frame{.width = 48.0F}),
+  }.With(Grow(), Spacing(5.0F), CrossAlign(CrossAxisAlignment::Center), Frame{.height = 32.0F});
+  return Column {
+    Row{}.With(Frame{.height = 2.0F}, Background(selected
+        ? active_group ? colors.primary : colors.outline : Color::Transparent())),
+    Row {
+      std::move(select),
+      Stack {
+        dirty && !hovered.Get() ? Row{}.With(Frame{.width = 7.0F, .height = 7.0F}, CornerRadius(4.0F),
+                                             Background(PendingEditsColor(theme.brightness))) : View{},
+        show_close && (!dirty || hovered.Get()) ? ProvideEnvironment(icon_style,
+            IconButton(app::images::close, close_label)
+                .OnClick([actions, tab] { actions.RequestClose(tab); }).With(Tooltip(close_label))) : View{},
+      }.With(Frame{.width = 24.0F, .height = 28.0F}, Align(HorizontalAlignment::Center, VerticalAlignment::Center)),
+    }.With(Padding(EdgeInsets::Symmetric(6.0F, 0.0F)), Spacing(3.0F), CrossAlign(CrossAxisAlignment::Center)),
+  }.With(Background(dragging ? colors.surface_container_high : background), CrossAlign(CrossAxisAlignment::Stretch),
+         ClipChildren(), Focusable{}, indication, Tooltip(tooltip),
+         Semantics{.role = SemanticRole::Tab, .label = label, .identifier = "file-tab-" + PanelId(tab->id), .selected = selected})
+      .OnClick([actions, tab] { if (actions.Available()) actions.Select(tab); })
+      .On<ViewEvents::Hover>([hovered](const HoverEvent& event) {
+        const bool inside = event.type != HoverEventType::Leave;
+        if (hovered.Get() != inside) hovered = inside;
+      });
+}
+
+[[huxerui::composable]]
+View ScrollableFileTabs(std::vector<View> tabs, std::string selected, std::size_t selected_index,
+                        std::shared_ptr<DropLayout> drop_layout, DocumentId group_anchor) {
+  const auto& theme = UseTheme();
+  const auto scroll = UseScrollController();
+  const auto tasks = UseTaskScope();
+  const auto count = tabs.size();
+  Lifecycle([tasks, scroll, selected_index] {
+    tasks.Post([scroll, selected_index] {
+      if (!scroll.IsConnected()) return;
+      const auto metrics = scroll.Metrics();
+      const auto start = selected_index * (file_tab_width + file_tab_gap);
+      const auto end = start + file_tab_width;
+      if (start < metrics.offset) scroll.ScrollTo(start);
+      else if (end > metrics.offset + metrics.viewport_extent) scroll.ScrollTo(end - metrics.viewport_extent);
+    });
+  }, selected, selected_index, count);
+  return ScrollView(Row(std::move(tabs)).With(Spacing(file_tab_gap)))
+      .ScrollAxis(Axis::Horizontal).Controller(scroll)
+      .With(Frame{.height = 35.0F}, Background(theme.colors.surface_container), ClipChildren(),
+            Semantics{.role = SemanticRole::TabList, .label = l10n::open_documents},
+            TrackDropArea{std::move(drop_layout), {.kind = DropArea::Kind::EditorTabStrip, .editor = group_anchor}})
+      .On<ViewEvents::ScrollInput>([scroll](const ScrollInputEvent& event) {
+        return event.delta_x == 0.0F && event.delta_y != 0.0F && scroll.MaxOffset() > 0.0F && scroll.ScrollBy(event.delta_y);
+      });
+}
+
+// DockTabBarContext is borrowed. Bind the tabs during the factory call, before composing the scroll view.
+View FileTabBar(WorkbenchActions actions, const DockTabBarContext& group, MenuHandle menu, ThemeSpec theme) {
+  const auto selected = std::string(group.Selected());
+  const auto active = actions.workspace->selected.Get();
+  const bool active_group = selected == PanelId(active);
+  const auto anchor = actions.workspace->Panel(selected);
+  const auto group_anchor = anchor ? anchor->id : 0;
+  std::vector<View> tabs;
+  std::size_t selected_index = 0;
+  for (const auto& item : group.Items()) {
+    const auto panel = std::string(item.id);
+    const auto tab = actions.workspace->Panel(panel);
+    if (!tab) continue;
+    const auto name = tab->Name();
+    const auto same_name = std::ranges::count_if(actions.workspace->tabs.Get(), [&](const Tab& other) {
+      return other->Name() == name;
+    });
+    std::string parent_label;
+    if (same_name > 1) {
+      if (const auto& saved = tab->saved.Get()) {
+        if (const auto local = saved->target->reference.AsFile(); local && local->Parent()) {
+          parent_label = local->Parent()->Name();
+        } else if (saved->target->directory) {
+          parent_label = saved->target->directory->Name();
+        }
+      }
+      if (parent_label.empty()) parent_label = "#" + panel;
+    }
+    if (panel == selected) selected_index = tabs.size();
+    const EditorTabDrag drag{actions.workspace, tab->id};
+    const bool code = tab->source.has_value();
+    const bool dirty = tab->Dirty();
+    auto row = FileTab(actions, tab, panel == selected, active_group, parent_label);
+    row = std::move(row).With(DragSource(drag, [name, parent_label, code, dirty] {
+      return TabDragCard(name, parent_label, code, dirty);
+    }).Scope(DragDropScope::Application))
+        .On<DragSourceEvents::Started>([actions, drag, name, parent_label, code, dirty, theme](const DragEvent& event) {
+          const auto tab = actions.workspace->Panel(PanelId(drag.document));
+          if (!tab || tab->Busy() || tab->unresolved.Get() || !actions.Available() ||
+              !CanTransferTab(*actions.workspace) || actions.folio->tab_drag) return;
+          actions.folio->tab_drag = drag;
+          actions.folio->dragging_tab = drag.document;
+#if defined(_WIN32)
+          if (event.device_kind == PointerDeviceKind::Mouse) {
+            const auto utf8 = [](const std::string& s) {
+              return std::u8string(s.begin(), s.end());
+            };
+            const auto& colors = theme.colors;
+            actions.folio->close_tab_preview = StartWindowsTabDragPreview(actions.window,
+                {utf8(name), utf8(parent_label), code, dirty, colors.surface, colors.outline, colors.on_surface,
+                 colors.on_surface_variant, colors.primary});
+          }
+#endif
+        })
+        .On<DragSourceEvents::Ended>([actions, drag](const DragDropResult& event) {
+          bool outside = event.released_outside_application;
+#if defined(_WIN32)
+          // OLE sees the preview window as a process window. Only actual editor windows count here.
+          if (!event.dropped && event.drag.device_kind == PointerDeviceKind::Mouse) {
+            POINT cursor{};
+            if (GetCursorPos(&cursor)) {
+              outside = true;
+              for (const auto& weak : actions.folio->windows) {
+                const auto owner = weak.lock();
+                if (!owner || !owner->window) continue;
+                const auto hwnd = windows::GetPlatformWindow(*owner->window);
+                RECT rect{};
+                if (hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetWindowRect(hwnd, &rect) &&
+                    PtInRect(&rect, cursor)) {
+                  outside = false;
+                  break;
+                }
+              }
+            }
+          }
+#endif
+          actions.FinishTabDrag(drag, outside && !event.dropped);
+        })
+        .On<DragSourceEvents::Canceled>([actions, drag](const DragEvent&) {
+          actions.FinishTabDrag(drag, false);
+        });
+    tabs.push_back(std::move(row).With(Frame{.width = file_tab_width},
+        TrackDropArea{actions.workspace->drop_layout,
+            {.kind = DropArea::Kind::EditorTab, .editor = tab->id, .group_anchor = group_anchor}})
+        .On<ViewEvents::ContextMenuRequested>([actions, tab, panel, menu](Point point) {
+          const auto& current = actions.workspace->editors.Get();
+          const auto* source_group = PanelGroup(current, panel);
+          if (!source_group || !actions.Available()) return;
+          const auto move = [actions, tab, panel](std::string target, DockPlacement placement) {
+            const auto& layout = actions.workspace->editors.Get();
+            if (!actions.Available() || !layout.Contains(panel) || !layout.Contains(target)) return;
+            actions.workspace->editors = layout.Dock(panel, target, placement);
+            actions.Select(tab);
+          };
+          std::vector<MenuEntry> entries{MenuItem(StringVariant::Format(l10n::close_document, tab->Name()),
+              [actions, tab] { actions.RequestClose(tab); })};
+          if (source_group->Panels().size() > 1) {
+            entries.emplace_back(MenuItem(l10n::split_editor_right, [move, panel] { move(panel, DockPlacement::Right); }));
+            entries.emplace_back(MenuItem(l10n::split_editor_down, [move, panel] { move(panel, DockPlacement::Bottom); }));
+          }
+          menu.ShowAt(point, std::move(entries));
+        }).Key(panel));
+  }
+  return ScrollableFileTabs(std::move(tabs), selected, selected_index, actions.workspace->drop_layout, group_anchor);
+}
+
 [[huxerui::composable]]
 View DocumentArea(WorkbenchActions actions) {
+  const auto tab_menu = UseMenu();
   const auto tabs = actions.workspace->tabs.Get();
   const auto selected = actions.workspace->selected.Get();
   const auto& theme = UseTheme();
+  const bool desktop = actions.application.SupportsMultipleWindows();
+  const auto tree = actions.workspace->editors.Get();
   View content;
-  Tab active;
+  const auto active = actions.workspace->Selected();
   if (tabs.empty()) {
     content = EmptyWorkspace(actions, theme);
+    if (desktop) {
+      content = std::move(content).With(TrackDropArea{actions.workspace->drop_layout, {DropArea::Kind::Editor}});
+    }
   } else {
     std::vector<View> pages;
-    pages.reserve(tabs.size());
+    std::vector<DockItem> panels;
     std::size_t index = 0;
     for (const auto& tab : tabs) {
-      const bool is_active = tab->id == selected;
-      if (is_active) {
-        index = pages.size();
-        active = tab;
-      }
+      const auto panel = PanelId(tab->id);
+      const auto* group = desktop ? PanelGroup(tree, panel) : nullptr;
+      const bool visible = desktop ? group && group->Selected() == panel : tab->id == selected;
+      View page;
       if (const auto& pending = tab->unresolved.Get()) {
         const bool restoring = actions.workspace->restoring.Get();
         const bool needs_folder = !pending->package.empty() || std::ranges::any_of(
             actions.workspace->folders.Get(), [&](const Entry& folder) {
               return folder->id == pending->folder && folder->unresolved.Get();
             });
-        pages.push_back(Column {
+        page = Column {
           Text(restoring ? l10n::workspace_loading : pending->library_document.empty()
               ? l10n::workspace_reconnect_file : l10n::library_document_unavailable),
           restoring || !pending->library_document.empty() ? View{} : Button(l10n::workspace_relocate)
@@ -3374,15 +4121,50 @@ View DocumentArea(WorkbenchActions actions) {
                                                                 : actions.picker->CanOpenFiles())),
                     Semantics{.identifier = "restore-document"}),
         }.With(Grow(), Padding(18.0F), Spacing(12.0F), MainAlign(MainAxisAlignment::Center),
-               CrossAlign(CrossAxisAlignment::Center)).Key(tab->id));
+               CrossAlign(CrossAxisAlignment::Center));
       } else {
-        auto page = tab->source ? CodeDocumentPage(actions, tab, is_active) : DocumentPage(actions, tab, is_active);
+        page = tab->source ? CodeDocumentPage(actions, tab, visible) : DocumentPage(actions, tab, visible);
+      }
+      if (desktop) {
+        if (visible) {
+          page = std::move(page).With(TrackDropArea{actions.workspace->drop_layout,
+              {.kind = DropArea::Kind::Editor, .editor = tab->id}});
+        }
+        page = std::move(page).On<ViewEvents::PointerIntercept>([actions, tab](const PointerEvent& event) {
+          if (event.type == PointerEventType::Down && actions.Available() && actions.workspace->Selected() != tab) {
+            actions.Select(tab);
+          }
+          return false;
+        });
+        auto title = tab->Name();
+        if (tab->Dirty()) title += "  •";
+        panels.emplace_back(panel, std::move(title), std::move(page));
+      } else {
+        if (visible) index = pages.size();
         pages.push_back(std::move(page).Key(tab->id));
       }
     }
-    content = IndexedPages(std::move(pages), index).With(Grow());
+    if (desktop) {
+      content = DockLayout(std::move(panels), tree)
+          .TabBar([actions, tab_menu, theme](const DockTabBarContext& group) {
+            return FileTabBar(actions, group, tab_menu, theme);
+          })
+          .OnChanged([actions](DockTree next) { actions.ApplyEditorLayout(std::move(next)); })
+          .With(Grow());
+    } else {
+      content = IndexedPages(std::move(pages), index).With(Grow());
+    }
   }
   auto status = actions.workspace->status.Get();
+#ifdef FREEIDE_HAS_PLUGINKIT
+  const auto& plugins = actions.folio->file_plugins;
+  const auto plugin_work = plugins ? plugins->package_work.Get() : FilePlugins::PackageWork::Idle;
+  if (plugin_work == FilePlugins::PackageWork::Inspecting) {
+    status = UseString(l10n::plugins_inspecting);
+  } else if (plugin_work == FilePlugins::PackageWork::Installing) {
+    status = UseString(l10n::plugins_installing);
+  } else
+#endif
   if (actions.folio->deleting_library_entries.Get()) {
     status = UseString(l10n::library_deleting);
   } else if (actions.workspace->picking.Get()) {
@@ -3407,9 +4189,9 @@ View DocumentArea(WorkbenchActions actions) {
   }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(theme.colors.background));
 }
 
-View SidebarLabel(const ImageResource& icon, std::string label, Color color) {
+View SidebarLabel(View icon, std::string label, Color color) {
   return Row {
-    Glyph(icon, color),
+    std::move(icon),
     EllipsizedLabel(std::move(label), color).With(Grow()),
   }.With(Spacing(7.0F), CrossAlign(CrossAxisAlignment::Center));
 }
@@ -3465,11 +4247,38 @@ std::vector<MenuEntry> FolderMenu(WorkbenchActions actions, const Entry& folder)
   return menu;
 }
 
+enum class SidebarRowFeedback { Hover, Press, ContextPress };
+
+Color SidebarRowFill(const ColorScheme& colors, SidebarRowFeedback feedback) {
+  auto fill = feedback == SidebarRowFeedback::Hover ? colors.on_surface : colors.primary;
+  switch (feedback) {
+  case SidebarRowFeedback::Hover: fill.alpha = 0.09F; break;
+  case SidebarRowFeedback::Press: fill.alpha = 0.20F; break;
+  case SidebarRowFeedback::ContextPress: fill.alpha = 0.26F; break;
+  }
+  return fill;
+}
+
 [[huxerui::composable]]
 View SidebarActionRow(View label, std::string name, bool desktop, float row_height, bool enabled,
-                      std::function<std::vector<MenuEntry>()> entries, bool root = false) {
+                      std::function<std::vector<MenuEntry>()> entries, bool root = false,
+                      std::optional<Color> drop_fill = std::nullopt) {
   const auto menu = UseMenu();
   const auto anchor = UseViewHandle();
+  const auto hovered = UseState(false);
+  const auto pressed = UseState(PointerButton::None);
+  const auto& colors = UseTheme().colors;
+  auto background = drop_fill.value_or(Color::Transparent());
+  if (enabled) {
+    const auto button = pressed.Get();
+    if (button == PointerButton::Secondary) {
+      background = SidebarRowFill(colors, SidebarRowFeedback::ContextPress);
+    } else if (button == PointerButton::Primary) {
+      background = SidebarRowFill(colors, SidebarRowFeedback::Press);
+    } else if (!drop_fill && hovered.Get()) {
+      background = SidebarRowFill(colors, SidebarRowFeedback::Hover);
+    }
+  }
   const auto open_menu = [enabled, entries, menu](Point point) {
     if (enabled) {
       menu.ShowAt(point, entries());
@@ -3481,7 +4290,23 @@ View SidebarActionRow(View label, std::string name, bool desktop, float row_heig
                                              StringVariant::Format(l10n::actions_for, name))
         .OnClick([menu, anchor, entries] { menu.Show(anchor, entries()); })
         .With(anchor, Frame{.width = row_height, .height = row_height}, Enabled(enabled)),
-  }.With(Frame{.height = row_height}, CrossAlign(CrossAxisAlignment::Center))
+  }.With(Frame{.height = row_height}, CrossAlign(CrossAxisAlignment::Center),
+         Background(background))
+      .On<ViewEvents::Hover>([hovered](const HoverEvent& event) {
+        const bool inside = event.type != HoverEventType::Leave;
+        if (hovered.Get() != inside) hovered = inside;
+      })
+      // The binding makes custom content targetable for context menus and leaves gesture ownership to TreeView.
+      .On<ViewEvents::Pointer>([enabled, pressed](const PointerEvent& event) {
+        const auto current = pressed.Get();
+        if (event.type == PointerEventType::Cancel ||
+            (event.type == PointerEventType::Up && event.changed_button == current)) {
+          if (current != PointerButton::None) pressed = PointerButton::None;
+        } else if (enabled && event.type == PointerEventType::Down &&
+                   (event.changed_button == PointerButton::Primary || event.changed_button == PointerButton::Secondary)) {
+          pressed = event.changed_button;
+        }
+      })
       .On<ViewEvents::ContextMenuRequested>(open_menu);
   if (!desktop) {
     return std::move(row).With(LongPressGesture{}).On<LongPressEvents::Ended>([open_menu](const LongPressEvent& event) {
@@ -3493,7 +4318,8 @@ View SidebarActionRow(View label, std::string name, bool desktop, float row_heig
 
 [[huxerui::composable]]
 View FolderTreeRow(WorkbenchActions actions, Entry entry, bool desktop, float row_height) {
-  const auto& colors = UseTheme().colors;
+  const auto& theme = UseTheme();
+  const auto& colors = theme.colors;
   const bool expanded = entry->expanded.Get();
   std::string label = entry->name;
   if (expanded && entry->load.Get() == FolderLoad::Loading) {
@@ -3501,12 +4327,20 @@ View FolderTreeRow(WorkbenchActions actions, Entry entry, bool desktop, float ro
   } else if (expanded && entry->load.Get() == FolderLoad::Failed) {
     label += " — couldn’t load";
   }
-  auto content = SidebarLabel(expanded ? app::images::folder_open : app::images::folder, std::move(label), colors.on_surface);
+  const auto parent = entry->parent.lock();
+  auto icon = NamedIcon(*actions.folio, entry->name, colors.on_surface, theme.brightness == ThemeBrightness::Light,
+                        control_icon_size, IconPath(FolderLocation(parent, entry->name).path), {}, true, expanded, !parent);
+  auto content = SidebarLabel(std::move(icon), std::move(label), colors.on_surface);
   if (desktop) {
     content = std::move(content).With(Tooltip(entry->error->empty() ? entry->name : entry->error.Get()));
   }
-  return SidebarActionRow(std::move(content), entry->name, desktop, row_height, actions.Available(),
-                          [actions, entry] { return FolderMenu(actions, entry); });
+  auto row = SidebarActionRow(std::move(content), entry->name, desktop, row_height, actions.Available(),
+                              [actions, entry] { return FolderMenu(actions, entry); });
+  if (desktop) {
+    row = std::move(row).With(TrackDropArea{actions.workspace->drop_layout,
+        {DropArea::Kind::Directory, entry->id, entry->directory->CanWrite()}});
+  }
+  return row;
 }
 
 std::vector<MenuEntry> LibraryMenu(WorkbenchActions actions, const LibraryEntry& entry) {
@@ -3544,18 +4378,20 @@ struct LibraryTransfer {
 
 [[huxerui::composable]]
 View LibraryTreeRow(WorkbenchActions actions, LibraryEntry entry, bool desktop, float row_height, bool selected) {
-  const auto& colors = UseTheme().colors;
+  const auto& theme = UseTheme();
+  const auto& colors = theme.colors;
   const auto drop_target = UseState(false);
   const bool expanded = entry.id.empty() ? actions.workspace->files_open.Get()
       : std::ranges::find(actions.workspace->library_expanded.Get(), entry.id) != actions.workspace->library_expanded->end();
-  const auto& icon = entry.folder ? (expanded ? app::images::folder_open : app::images::folder) : app::images::file_text;
-  auto label = SidebarLabel(icon, entry.name, selected ? colors.on_primary_container : colors.on_surface);
+  const auto tint = selected ? colors.on_primary_container : colors.on_surface;
+  auto label = SidebarLabel(NamedIcon(*actions.folio, entry.name, tint, theme.brightness == ThemeBrightness::Light,
+                                     control_icon_size, {}, {}, entry.folder, expanded, entry.id.empty()), entry.name, tint);
   if (desktop) {
     label = std::move(label).With(Tooltip(entry.name));
   }
   auto row = SidebarActionRow(std::move(label), entry.name, desktop, row_height, actions.Available(),
-      [actions, entry] { return LibraryMenu(actions, entry); }, entry.id.empty())
-      .With(Background(drop_target.Get() ? colors.primary_container : Color::Transparent()));
+      [actions, entry] { return LibraryMenu(actions, entry); }, entry.id.empty(),
+      drop_target.Get() ? std::optional{colors.primary_container} : std::nullopt);
   if (!desktop) {
     return row;
   }
@@ -3597,10 +4433,12 @@ std::vector<SidebarItem> LibraryChildren(const std::shared_ptr<DocumentLibrary>&
 
 [[huxerui::composable]]
 View RecentTreeRow(WorkbenchActions actions, Recent item, bool desktop, float row_height) {
-  const auto& colors = UseTheme().colors;
+  const auto& theme = UseTheme();
+  const auto& colors = theme.colors;
   const auto name = item->Name(actions.folio->library.get());
-  const auto& icon = item->record.kind == RecentKind::File ? app::images::file_text : app::images::folder;
-  auto label = SidebarLabel(icon, name, colors.on_surface_variant);
+  auto label = SidebarLabel(NamedIcon(*actions.folio, name, colors.on_surface_variant,
+                                     theme.brightness == ThemeBrightness::Light, control_icon_size, {}, {},
+                                     item->record.kind != RecentKind::File), name, colors.on_surface_variant);
   if (desktop) {
     label = std::move(label).With(Tooltip(item->record.location.path.empty() ? name : item->record.location.path));
   }
@@ -3619,6 +4457,26 @@ View RecentTreeRow(WorkbenchActions actions, Recent item, bool desktop, float ro
   });
 }
 
+[[huxerui::composable]]
+View ExternalFileTreeRow(WorkbenchActions actions, Entry entry, bool desktop, float row_height,
+                         bool selected, std::function<void()> open) {
+  const auto& theme = UseTheme();
+  const auto tint = selected ? theme.colors.on_primary_container : theme.colors.on_surface;
+  const auto parent = entry->parent.lock();
+  const auto relative = FolderLocation(parent, entry->name);
+  auto label = SidebarLabel(NamedIcon(*actions.folio, entry->name, tint, theme.brightness == ThemeBrightness::Light,
+                                     control_icon_size, IconPath(relative.path), IconLanguage(entry->name)),
+                            entry->name, tint).With(Tooltip(LocationLabel(*entry->file)));
+  auto row = SidebarActionRow(std::move(label), entry->name, desktop, row_height, actions.Available(), [open] {
+    return std::vector<MenuEntry>{MenuItem(l10n::open_file, open)};
+  });
+  if (desktop && parent && parent->directory) {
+    row = std::move(row).With(TrackDropArea{actions.workspace->drop_layout,
+        {DropArea::Kind::FileRow, parent->id, parent->directory->CanWrite()}});
+  }
+  return row;
+}
+
 // The vertical virtual layout needs a finite cross-axis extent for growing row children.
 class FileTreeContent final : public Layout<FileTreeContent> {
 public:
@@ -3633,7 +4491,16 @@ public:
 
 [[huxerui::composable]]
 View FilesSidebar(WorkbenchActions actions, bool desktop, float row_height) {
-  const auto& colors = UseTheme().colors;
+  const auto& theme = UseTheme();
+  const auto& colors = theme.colors;
+  auto tree_style = UseEnvironment<TreeViewStyle>();
+  tree_style.selected_background = colors.primary_container;
+  tree_style.indication = Indication{
+      .hover = IndicationLayer{.fill = SidebarRowFill(colors, SidebarRowFeedback::Hover),
+                               .enter = SnapSpec{}, .exit = SnapSpec{}},
+      .press = IndicationLayer{.fill = SidebarRowFill(colors, SidebarRowFeedback::Press),
+                               .enter = SnapSpec{}, .exit = SnapSpec{}},
+  };
   const auto workspace = actions.workspace;
   const auto selected = workspace->Selected();
   const auto selected_entry = selected ? FolderFileRow(selected, *workspace) : Entry{};
@@ -3718,8 +4585,6 @@ View FilesSidebar(WorkbenchActions actions, bool desktop, float row_height) {
     }
     return {};
   };
-  const auto tree_style = UseEnvironment<TreeViewStyle>();
-  const auto& theme = UseTheme();
   // TreeView virtualizes vertically. Set a common content width from the expanded branches
   // so the horizontal range stays stable as rows enter and leave the vertical viewport.
   const auto horizontal = UseScrollController();
@@ -3747,33 +4612,35 @@ View FilesSidebar(WorkbenchActions actions, bool desktop, float row_height) {
   };
   measure_rows(measure_rows, roots, 0);
 
+  // TreeView measures its factory result directly. Keep a layout outside each stateful row scope.
+  const auto tree_row = [](View content) -> View { return Row{std::move(content).With(Grow())}; };
   auto tree = TreeView<SidebarItem>(std::move(roots),
-      [actions, colors, desktop, row_height, selected_entry, library_selection, workspace_name, library](const SidebarItem& item) -> View {
+      [actions, theme, colors, desktop, row_height, selected_entry, library_selection, workspace_name, library, open, tree_row]
+      (const SidebarItem& item) -> View {
         if (const auto* entry = std::get_if<LibraryEntry>(&item)) {
-          return LibraryTreeRow(actions, *entry, desktop, row_height, !entry->folder && entry->id == library_selection)
+          return tree_row(LibraryTreeRow(actions, *entry, desktop, row_height, !entry->folder && entry->id == library_selection))
               .Key("library-" + entry->id);
         }
         if (const auto* node = std::get_if<Entry>(&item)) {
           const auto& entry = *node;
           if (entry->directory) {
-            return FolderTreeRow(actions, entry, desktop, row_height).Key(entry->id);
+            return tree_row(FolderTreeRow(actions, entry, desktop, row_height)).Key(entry->id);
           }
-          return SidebarLabel(app::images::file_text, entry->name,
-                              entry == selected_entry ? colors.on_primary_container : colors.on_surface)
-              .With(Tooltip(LocationLabel(*entry->file))).Key(entry->id);
+          return tree_row(ExternalFileTreeRow(actions, entry, desktop, row_height, entry == selected_entry,
+              [open, entry] { open(entry); })).Key(entry->id);
         }
         if (const auto* recent = std::get_if<Recent>(&item)) {
-          return RecentTreeRow(actions, *recent, desktop, row_height).Key((*recent)->record.id);
+          return tree_row(RecentTreeRow(actions, *recent, desktop, row_height)).Key((*recent)->record.id);
         }
         const auto section = std::get<SidebarSection>(item);
         if (section == SidebarSection::Workspace && library) {
-          return LibraryTreeRow(actions, {.name = workspace_name, .folder = true}, desktop, row_height, false)
+          return tree_row(LibraryTreeRow(actions, {.name = workspace_name, .folder = true}, desktop, row_height, false))
               .Key("workspace-root");
         }
         const bool heading = section == SidebarSection::Workspace || section == SidebarSection::External ||
             section == SidebarSection::Recent;
         return Text(SidebarSectionLabel(section), TextRole::Label)
-            .With(FontSize(heading ? 11.0F : 12.0F), Foreground(colors.on_surface_variant))
+            .With(FontSize((heading ? 11.0F : 12.0F) * UiFontScale(theme)), Foreground(colors.on_surface_variant))
             .Key("sidebar-section-" + std::to_string(static_cast<int>(section)));
       }, item_info).Children(children).OnExpandedChanged([actions, workspace](const SidebarItem& item, bool expanded) {
         if (const auto* entry = std::get_if<LibraryEntry>(&item)) {
@@ -3806,6 +4673,9 @@ View FilesSidebar(WorkbenchActions actions, bool desktop, float row_height) {
         return event.modifiers.shift && event.delta_x == 0.0F && event.delta_y != 0.0F &&
             horizontal.MaxOffset() > 0.0F && horizontal.ScrollBy(event.delta_y);
       });
+  if (desktop) {
+    viewport = std::move(viewport).With(TrackDropArea{workspace->drop_layout, {DropArea::Kind::TreeViewport}});
+  }
   return viewport;
 }
 
@@ -3964,9 +4834,11 @@ View OutlineSidebar(WorkbenchActions actions, Tab tab, bool desktop, float row_h
 View Sidebar(WorkbenchActions actions, bool desktop) {
   const auto& theme = UseTheme();
   const auto& colors = theme.colors;
-  const float row_height = desktop ? 32.0F : 44.0F;
+  const float row_height = desktop ? 32.0F * std::max(1.0F, UiFontScale(theme)) : 44.0F;
   const auto workspace = actions.workspace;
-  const bool outline = workspace->showing_outline.Get();
+  const auto selected = workspace->Selected();
+  const bool has_outline = selected && !selected->source && !selected->unresolved.Get();
+  const bool outline = has_outline && workspace->showing_outline.Get();
   auto tabs_style = UseEnvironment<TabsStyle>();
   tabs_style.background = Color::Transparent();
   tabs_style.label_style = TextStyle{
@@ -3979,7 +4851,8 @@ View Sidebar(WorkbenchActions actions, bool desktop) {
   tabs_style.item_padding = EdgeInsets::Symmetric(4.0F, 3.0F);
   tabs_style.minimum_height = row_height;
   tabs_style.expand_items = true;
-  const auto section_switch = Tabs({l10n::files, l10n::outline}, outline ? 1U : 0U)
+  const auto section_switch = Tabs(has_outline ? std::vector<StringVariant>{l10n::files, l10n::outline}
+                                               : std::vector<StringVariant>{l10n::files}, outline ? 1U : 0U)
       .OnChanged([actions](std::size_t index) {
         actions.workspace->showing_outline = index == 1;
         actions.folio->Persist(*actions.workspace);
@@ -4012,67 +4885,6 @@ View Sidebar(WorkbenchActions actions, bool desktop) {
 View DirtyDot(const ThemeSpec& theme, bool dirty) {
   return dirty ? Row{}.With(Frame{.width = 6.0F, .height = 6.0F},
       Background(PendingEditsColor(theme.brightness)), CornerRadius(3.0F), Semantics{.hidden = true}) : View{};
-}
-
-[[huxerui::composable]]
-View TabHeader(WorkbenchActions actions, Tab tab, bool only_tab) {
-  const auto& theme = UseTheme();
-  const auto& colors = theme.colors;
-  const auto name = tab->Name();
-  const bool dirty = tab->Dirty();
-  const bool active = actions.workspace->selected.Get() == tab->id;
-  const auto label = dirty ? StringVariant::Format(l10n::unsaved_document, name) : StringVariant{name};
-  const bool enabled = !actions.workspace->closing.Get();
-  const auto foreground = active ? colors.on_primary_container : colors.on_surface_variant;
-  View name_row = Row {
-    Glyph(app::images::file_text, foreground),
-    only_tab ? DirtyDot(theme, dirty) : View{},
-    EllipsizedLabel(name, foreground).With(Grow()),
-    only_tab ? View{} : DirtyDot(theme, dirty),
-  }.With(Frame{.min_height = 30.0F}, Padding(EdgeInsets::Symmetric(6.0F, 2.0F)),
-         Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center));
-  if (only_tab) {
-    name_row = std::move(name_row).With(Semantics{.label = label, .descendants = SemanticDescendantPolicy::Exclude});
-  } else {
-    name_row = ClickableRow(std::move(name_row), theme, {.role = SemanticRole::Tab, .label = label, .selected = active},
-                           [actions, tab] { actions.Select(tab); }).With(Enabled(enabled));
-  }
-  return Column {
-    Row{}.With(Frame{.height = 2.0F}, Background(active ? colors.primary : Color::Transparent())),
-    Row {
-      std::move(name_row).With(Grow(), Tooltip(name)),
-      IconButton(app::images::close, StringVariant::Format(l10n::close_document, name)).OnClick([actions, tab] { actions.RequestClose(tab); })
-          .With(Enabled(enabled), Tooltip(StringVariant::Format(l10n::close_document, name))),
-    }.With(Grow(), Padding(EdgeInsets::Symmetric(3.0F, 0.0F)), CrossAlign(CrossAxisAlignment::Center)),
-  }.With(Frame{.height = 38.0F}, CrossAlign(CrossAxisAlignment::Stretch), ClipChildren(),
-         CornerRadius(CornerRadii::Top(theme.shapes.small)),
-         Background(active ? colors.primary_container : Color::Transparent()));
-}
-
-constexpr float tab_width = 160.0F;
-constexpr float single_title_width = 210.0F;
-
-[[huxerui::composable]]
-View TabStrip(WorkbenchActions actions) {
-  const auto tabs = actions.workspace->tabs.Get();
-  const auto selected = actions.workspace->selected.Get();
-  const auto scroll = UseScrollController();
-  const auto found = std::ranges::find_if(tabs, [selected](const Tab& tab) { return tab->id == selected; });
-  const auto index = static_cast<std::size_t>(found - tabs.begin());
-  Lifecycle([scroll, index, count = tabs.size()] {
-    if (count > 1 && index < count) {
-      scroll.ScrollToItem(index, ScrollAlignment::Center);
-    }
-  }, selected, index, tabs.size());
-  if (tabs.empty()) {
-    return Spacer().With(Grow());
-  }
-  if (tabs.size() == 1) {
-    return TabHeader(actions, tabs.front(), true).With(Grow());
-  }
-  return VirtualList(tabs, [actions](const Tab& tab) { return TabHeader(actions, tab, false).Key(tab->id); })
-      .ScrollAxis(Axis::Horizontal).ItemExtent(tab_width).Controller(scroll)
-      .With(Grow(), Frame{.height = 38.0F}, Semantics{.role = SemanticRole::TabList, .label = l10n::open_documents});
 }
 
 [[huxerui::composable]]
@@ -4127,7 +4939,7 @@ View WorkbenchBar(WorkbenchActions actions, bool desktop) {
   const bool document_actions = available && active && !active->unresolved.Get() && !active->Busy();
   const auto original = active ? active->saved.Get() : nullptr;
   const bool managed = original && original->target->library;
-  const bool can_save_to_library = actions.folio->library && document_actions && original && !managed;
+  const bool can_save_to_library = actions.folio->library && document_actions && active->source && original && !managed;
   const auto viewport = UseViewportClass();
   const bool narrow_desktop = desktop && viewport == ViewportClass::Compact;
   const bool compact_mobile = !desktop && viewport == ViewportClass::Compact;
@@ -4138,41 +4950,27 @@ View WorkbenchBar(WorkbenchActions actions, bool desktop) {
   const auto mode = read_only ? l10n::reading_mode : l10n::editing_mode;
   const auto switch_mode = read_only ? l10n::switch_to_editing : l10n::switch_to_reading;
   View mode_button;
-  if (active && !active->unresolved.Get()) {
+  if (active && active->source && !active->unresolved.Get() && !(original && original->plugin_preview)) {
     const float radius = control_size / 2.0F;
     auto indication = theme.interactions.indication;
     indication.geometry = {.layer_size = Size{control_size, control_size}, .clip_corner_radii = CornerRadii{radius}};
     mode_button = IconButton(read_only ? app::images::file_text : app::images::file_pen, switch_mode)
         .OnClick([actions, active] { actions.ToggleReadingMode(active); })
         .With(Frame{.width = control_size, .height = control_size}, CornerRadius(radius), indication,
-              Enabled(document_actions && (active->source || active->editor.Get().has_value())), Tooltip(switch_mode),
+              Enabled(document_actions), Tooltip(switch_mode),
               Foreground(read_only ? colors.on_primary_container : colors.on_surface_variant),
               Background(read_only ? colors.primary_container : Color::Transparent()),
               Semantics{.state_description = mode, .identifier = "toggle-reading-mode"})
-        .On<ViewEvents::PointerIntercept>([active](const PointerEvent& event) {
-          // A mouse press can move focus before Click, which would otherwise commit the preedit.
-          if (event.type == PointerEventType::Down && event.changed_button == PointerButton::Primary) {
-            if (const auto editor = active->editor.Get(); editor && editor->IsComposing()) {
-              editor->Execute(Undo{});
-            }
-          }
-          return false;
-        })
         .Key("reading-mode");
   }
   View title;
   if (desktop) {
-    const auto count = workspace->tabs->size();
-    const bool show_new = active && !narrow_desktop;
-    const float tabs_width = count == 1 ? single_title_width : tab_width * static_cast<float>(count);
-    const View strip = Row {
-      TabStrip(actions).Key("tab-strip"),
-      show_new ? IconButton(app::images::plus, l10n::new_document).OnClick([actions] {
+    title = Row {
+      EllipsizedLabel(FREEIDE_APP_NAME, colors.on_surface).With(Grow()),
+      IconButton(app::images::plus, l10n::new_document).OnClick([actions] {
         actions.Execute(FolioCommand::NewDocument);
-      }).With(icon_frame, Tooltip(l10n::new_document), Enabled(actions.CanExecute(FolioCommand::NewDocument))) : View{},
-    }.With(Frame{.max_width = tabs_width + (show_new ? control_size : 0.0F)},
-           CrossAlign(CrossAxisAlignment::Center), ClipChildren());
-    title = Column {strip}.With(Grow(), CrossAlign(CrossAxisAlignment::Start));
+      }).With(icon_frame, Tooltip(l10n::new_document), Enabled(actions.CanExecute(FolioCommand::NewDocument))),
+    }.With(Grow(), CrossAlign(CrossAxisAlignment::Center));
   } else if (active) {
     const auto name = active->Name();
     const bool dirty = active->Dirty();
@@ -4207,7 +5005,6 @@ View WorkbenchBar(WorkbenchActions actions, bool desktop) {
     };
     std::vector<MenuEntry> entries{
         item(l10n::new_document, FolioCommand::NewDocument),
-        MenuItem("New rich document", [actions] { actions.NewRichDocument(); }).Enabled(available),
         item(l10n::open_file_menu, FolioCommand::OpenFile),
     };
     if (actions.folio->library) {
@@ -4223,22 +5020,25 @@ View WorkbenchBar(WorkbenchActions actions, bool desktop) {
         MenuItem(l10n::open_package, [actions] { actions.PickOpen(OpenKind::Package); })
             .Enabled(available && actions.picker->CanOpenDirectories()),
         MenuSection{},
-        item(l10n::save, FolioCommand::Save),
     });
-    if (!IsMobilePlatform() && !managed) {
+    if (!active || active->source) {
+      entries.emplace_back(item(l10n::save, FolioCommand::Save));
+    }
+    if (!IsMobilePlatform() && (!active || active->source) && !managed) {
       entries.emplace_back(item(l10n::save_as_menu, FolioCommand::SaveAs));
     }
     if (can_save_to_library) {
       entries.emplace_back(MenuItem(l10n::library_save_copy, [actions, active] { actions.RequestSave(active, WriteKind::Library); }));
     }
+    if (document_actions && !active->source) {
+      entries.emplace_back(MenuItem(l10n::locate_attachment_folder, [actions, active] { actions.LocateAttachments(active); })
+          .Enabled(actions.picker->CanOpenDirectories()));
+    }
     entries.insert(entries.end(), {
         MenuItem(l10n::export_copy_menu, [actions, active] { actions.RequestSave(active, WriteKind::Export); })
             .Enabled(document_actions && (actions.picker->CanSaveFiles() || actions.picker->CanOpenDirectories(true))),
-        MenuItem(l10n::locate_attachment_folder, [actions, active] { actions.LocateAttachments(active); })
-            .Enabled(document_actions && actions.picker->CanOpenDirectories()),
         MenuSection{},
         MenuItem("Load code sample", [actions] { actions.NewDocument(true); }).Enabled(available),
-        MenuItem(l10n::load_sample, [actions] { actions.NewRichDocument(true); }).Enabled(available),
     });
     if (!IsMobilePlatform()) {
       entries.insert(entries.begin(), {item(l10n::command_palette_menu, FolioCommand::OpenCommandPalette), MenuSection{}});
@@ -4247,9 +5047,16 @@ View WorkbenchBar(WorkbenchActions actions, bool desktop) {
       entries.emplace_back(item(l10n::find_in_document, FolioCommand::Find));
     }
     if (desktop) {
+      entries.emplace_back(MenuItem(l10n::split_editor_right, [actions] { actions.SplitEditor(DockPlacement::Right); })
+          .Enabled(document_actions));
+      entries.emplace_back(MenuItem(l10n::split_editor_down, [actions] { actions.SplitEditor(DockPlacement::Bottom); })
+          .Enabled(document_actions));
       entries.emplace_back(MenuItem(l10n::new_window, [actions] { actions.NewWindow(); }).Enabled(available));
     }
     entries.emplace_back(MenuSection{});
+#ifdef FREEIDE_HAS_PLUGINKIT
+    entries.emplace_back(MenuItem(l10n::plugins_title, [actions] { actions.ShowPlugins(); }).Enabled(available));
+#endif
     entries.emplace_back(item(l10n::settings_menu, FolioCommand::Settings));
     file_menu.Show(actions.file_menu_focus, std::move(entries));
   };
@@ -4267,7 +5074,7 @@ View WorkbenchBar(WorkbenchActions actions, bool desktop) {
         .OnClick([actions] { actions.Execute(FolioCommand::Find); })
         .With(icon_frame, Tooltip(l10n::find_in_document), Enabled(actions.CanExecute(FolioCommand::Find)))
         .Key("find") : View{},
-    active && !narrow_desktop && !compact_mobile ? IconButton(app::images::save, l10n::save)
+    active && active->source && !narrow_desktop && !compact_mobile ? IconButton(app::images::save, l10n::save)
         .OnClick([actions] { actions.Execute(FolioCommand::Save); })
         .With(icon_frame, Tooltip(l10n::save), Enabled(actions.CanExecute(FolioCommand::Save))).Key("save") : View{},
     IconButton(app::images::more, l10n::file_actions).OnClick(menu)
@@ -4312,6 +5119,15 @@ void InstallFolioWithWorkspace(ApplicationContext& context, std::shared_ptr<Work
   }
   if (data_directory) {
     folio->library = std::make_shared<DocumentLibrary>(data_directory->Child("library"));
+#ifdef FREEIDE_HAS_PLUGINKIT
+    try {
+      const auto tasks = UseApplicationTaskScope();
+      folio->file_plugins = std::make_shared<FilePlugins>(data_directory->Child("plugins"), tasks);
+      tasks.Launch([plugins = folio->file_plugins] { return plugins->Initialize(); });
+    } catch (const std::exception& error) {
+      folio->file_plugins_error = error.what();
+    }
+#endif
   }
   folio->store = store ? std::move(store) : std::make_shared<WorkspaceStore>(data_directory);
   if (const auto& library = folio->library; library && library->HasSavedCatalog()) {
@@ -4349,7 +5165,8 @@ void InstallFolioWithWorkspace(ApplicationContext& context, std::shared_ptr<Work
 void InstallWorkbench(WindowContext& context) {
   InstallBrowser(context);
   const auto folio = UseService<FolioState>();
-  auto workspace = std::make_shared<Workspace>();
+  auto workspace = std::exchange(folio->installing_detached, {});
+  if (!workspace) workspace = std::make_shared<Workspace>();
   if (auto record = std::exchange(folio->installing, std::nullopt)) {
     workspace->id = record->id;
     workspace->restoring = true;
@@ -4377,6 +5194,19 @@ void InstallWorkbench(WindowContext& context) {
     workspace->folders = std::move(folders);
     std::vector<Tab> tabs;
     for (auto& item : record->tabs) {
+      // Older workspaces only marked packages without a local directory. Recover the
+      // explicit package choice from its saved directory and package history when available.
+      if (item.package.empty() && item.library_document.empty() && item.folder == 0 &&
+          !item.location.path.empty() && !item.attachments.path.empty()) {
+        const auto file = File(item.location.path);
+        const auto parent = File(item.attachments.path);
+        if ((file.Name() == "article.md" || file.Name() == "article.json") && file.Parent() == parent &&
+            std::ranges::any_of(folio->recent.Get(), [&](const Recent& item) {
+              return item->record.kind == RecentKind::Package && item->record.location.path == parent.Path();
+            })) {
+          item.package = parent.Name();
+        }
+      }
       auto tab = std::make_shared<DocumentTab>(item.id, item.name, NewWorkingDirectory(UseApplication()),
                                                RichDocument{}, nullptr, std::nullopt);
       tab->reading_position = item.reading_position;
@@ -4388,6 +5218,9 @@ void InstallWorkbench(WindowContext& context) {
     if (!tabs.empty()) {
       const auto selected = std::ranges::find_if(tabs, [&](const Tab& tab) { return tab->id == record->selected; });
       workspace->selected = selected == tabs.end() ? tabs.front()->id : (*selected)->id;
+      std::vector<std::string> panels;
+      for (const auto& tab : tabs) panels.push_back(PanelId(tab->id));
+      workspace->editors = DockTree::Tabs(std::move(panels), PanelId(workspace->selected.Get()));
     }
     workspace->tabs = std::move(tabs);
   }
@@ -4425,6 +5258,15 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
       folio->Persist(*workspace);
     }
     return [folio, workspace, application_tasks] {
+      if (folio->tab_drag && folio->tab_drag->source.lock() == workspace) {
+        folio->tab_drag.reset();
+        folio->tab_destination.reset();
+        folio->dragging_tab = std::nullopt;
+        if (auto cleanup = std::exchange(folio->close_tab_preview, {})) cleanup();
+        for (const auto& weak : folio->windows) {
+          if (const auto owner = weak.lock()) owner->drop_feedback = std::nullopt;
+        }
+      }
       folio->FlushReadingPositions(*workspace);
       if (workspace->restoring.Get()) {
         workspace->restoring = false;
@@ -4472,14 +5314,24 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
     }
   }, can_open_activated, folio->window_revision.Get(), window_state);
   window.OnCloseRequest([actions] { return actions.OnCloseRequest(); }, workspace);
-#if defined(_WIN32)
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
   Lifecycle([actions] {
     const auto install = [actions] {
-      return InstallWindowsDrop(actions.window, [actions](std::vector<File> paths) {
-        actions.tasks.Post([actions, paths = std::move(paths)]() mutable {
-          actions.OpenDroppedPaths(std::move(paths));
-        });
-      });
+      DesktopDropCallbacks callbacks{
+          [actions](const DesktopDropPreview& preview) { return actions.HoverDrop(preview); },
+          [workspace = actions.workspace] { workspace->drop_feedback = std::nullopt; },
+          [actions](Point point, std::vector<File> paths) { return actions.DropPaths(point, std::move(paths)); },
+          [actions](Point point) { return actions.HoverTabDrop(point); },
+          [actions](Point point) {
+            const auto drag = actions.folio->tab_drag;
+            return drag && actions.DropTabAt(*drag, point);
+          },
+      };
+#if defined(_WIN32)
+      return InstallWindowsDrop(actions.window, std::move(callbacks));
+#else
+      return InstallLinuxDrop(actions.window, std::move(callbacks));
+#endif
     };
     auto cleanup = std::make_shared<std::function<void()>>(install());
     if (!*cleanup) {
@@ -4514,6 +5366,8 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
   };
   Lifecycle([dispatch, on_key] { dispatch = on_key; }, theme, modal_sidebar);
 
+  const auto file_icon = UseVectorImage(app::images::file_text);
+  const auto folder_icon = UseVectorImage(app::images::folder);
   if (desktop) {
     const auto sizes = workspace->pane_sizes.Get();
     const bool visible = workspace->sidebar_visible.Get();
@@ -4540,7 +5394,24 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
           actions.folio->Persist(*workspace);
         }
       }).With(Grow()),
-    }.With(CrossAlign(CrossAxisAlignment::Stretch), SafeAreaPadding(), Background(theme.colors.background));
+    }.With(CrossAlign(CrossAxisAlignment::Stretch), SafeAreaPadding(), Background(theme.colors.background),
+        PaintDropFeedback{workspace->drop_feedback.Get(), theme.colors.primary, theme.colors.surface,
+                          theme.colors.on_surface_variant, file_icon, folder_icon},
+        DropTarget::Accepts<EditorTabDrag>([actions](const EditorTabDrag&) {
+          return actions.Available() && CanTransferTab(*actions.workspace);
+        }).Scope(DragDropScope::Application))
+        .On<DropEvents<EditorTabDrag>::Entered>([actions](const EditorTabDrag&, const DropEvent& event) {
+          actions.HoverTabDrop(event.window_position);
+        })
+        .On<DropEvents<EditorTabDrag>::Moved>([actions](const EditorTabDrag&, const DropEvent& event) {
+          actions.HoverTabDrop(event.window_position);
+        })
+        .On<DropEvents<EditorTabDrag>::Exited>([workspace](const EditorTabDrag&, const DropEvent&) {
+          workspace->drop_feedback = std::nullopt;
+        })
+        .On<DropEvents<EditorTabDrag>::Dropped>([actions](const EditorTabDrag& drag, const DropEvent& event) {
+          actions.DropTabAt(drag, event.window_position);
+        });
   }
   const auto content = Column {
     WorkbenchBar(actions, false),

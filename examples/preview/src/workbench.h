@@ -51,7 +51,6 @@ struct SourceEditorOptions {
 };
 
 huxerui::View SourceEditorPane(huxerui::codeeditor::EditorController editor, SourceEditorOptions options);
-huxerui::richeditor::ImportResult LoadSample();
 using WorkbenchKeyHandler = std::function<bool(const huxerui::KeyEvent&)>;
 huxerui::View Workbench(huxerui::State<WorkbenchKeyHandler> dispatch);
 huxerui::WindowOptions FolioWindowOptions();

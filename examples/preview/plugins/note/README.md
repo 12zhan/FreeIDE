@@ -19,7 +19,7 @@ cmake --build build/note-plugin --config Release
 
 If the Windows app is already configured, use its build directory in the SDK command. For a Ninja cross-build, use `-G Ninja`, the existing `-DCMAKE_TOOLCHAIN_FILE=...`, and `-DCMAKE_BUILD_TYPE=Release` for both configurations. The `FreeIDE-plugin-sdk` target publishes the C++ headers, CMake helper, and ABI stamp. The second build only needs that SDK and HuxerUI.
 
-The generated package folder is `build/note-plugin/packages/freeide-note/Release`. In FreeIDE, open **File actions → Plugins → Install plugin…**, select that folder, and approve the package. Open [sample.note](sample.note) and check that the preview starts at `This line is displayed by the FreeIDE Note plugin.`
+Run `python3 examples/preview/plugin-sdk/pack_fpk.py build/note-plugin/packages/freeide-note/Release freeide-note.fpk`. Select the resulting `.fpk` from **File actions → Plugins → Install plugin…** and approve the package. Open [sample.note](sample.note) and check that the preview starts at `This line is displayed by the FreeIDE Note plugin.`
 
 ## Author a handler
 

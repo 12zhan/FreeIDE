@@ -16,7 +16,7 @@ cmake -S examples/preview/plugins/side_panel -B build/windows-side-panel `
 cmake --build build/windows-side-panel --config Release --target freeide-side-panel-package
 ```
 
-Select `build/windows-side-panel/packages/freeide-side-panel/Release` when installing the package.
+Run `python3 examples/preview/plugin-sdk/pack_fpk.py build/windows-side-panel/packages/freeide-side-panel/Release side-panel-windows.fpk`.
 
 ## Android
 
@@ -32,11 +32,11 @@ cmake -S examples/preview/plugins/side_panel -B build/android-side-panel -G Ninj
 cmake --build build/android-side-panel --target freeide-side-panel-package
 ```
 
-Copy the entire `build/android-side-panel/packages/freeide-side-panel/RelWithDebInfo` directory to your device for installation. To target `x86_64`, use that ABI and the corresponding host SDK output.
+Run `python3 examples/preview/plugin-sdk/pack_fpk.py build/android-side-panel/packages/freeide-side-panel/RelWithDebInfo side-panel-android.fpk` and copy the resulting file to your device. To target `x86_64`, use that ABI and the corresponding host SDK output.
 
 ## Install and try it
 
-Open **File actions → Plugins → Install plugin…**, choose the package directory, and approve it. Open both counters and increment each independently. Disable or remove the package with a panel open to exercise detachment.
+Open **File actions → Plugins → Install plugin…**, choose the `.fpk` for your platform, and approve it. Open both counters and increment each independently. Disable or remove the package with a panel open to exercise detachment.
 
 ## Author a panel
 

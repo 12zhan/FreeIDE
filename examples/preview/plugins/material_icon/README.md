@@ -16,7 +16,7 @@ cmake --build build/windows-material-icon --config Release --target freeide-mate
 
 For a Ninja cross-build, use `-G Ninja`, the Windows x64 MSVC-ABI toolchain you used for FreeIDE, and `-DCMAKE_BUILD_TYPE=Release`. The HuxerUI SDK must include its resource compiler (`hrc`) for your build machine. Compilation uses only the local SDKs and bundled data.
 
-In FreeIDE, open **File actions → Plugins → Install plugin…** and select `build/windows-material-icon/packages/freeide-material-icon/Release`. Keep the entire package directory together, including `plugin.json`, `plugin.dll`, and `resources/`.
+Run `python3 examples/preview/plugin-sdk/pack_fpk.py build/windows-material-icon/packages/freeide-material-icon/Release material-icon.fpk`. Select the resulting `.fpk` from **File actions → Plugins → Install plugin…**.
 
 ## Matching and assets
 

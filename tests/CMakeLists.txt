@@ -3,6 +3,8 @@ add_executable(richeditor_core_tests core.cpp ${folio_formula_source})
 target_link_libraries(richeditor_core_tests PRIVATE HuxerUI::RichEditor)
 add_test(NAME richeditor.core COMMAND richeditor_core_tests)
 
+add_subdirectory(fpk)
+
 if (TARGET HuxerUI::testing)
     add_executable(richeditor_ui_tests ui.cpp ${folio_formula_source})
     target_link_libraries(richeditor_ui_tests PRIVATE HuxerUI::RichEditor HuxerUI::testing)

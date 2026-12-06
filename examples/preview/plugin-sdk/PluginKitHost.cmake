@@ -45,16 +45,24 @@ endif ()
 target_compile_definitions(FreeIDE PRIVATE FREEIDE_HAS_PLUGINKIT=1)
 target_include_directories(FreeIDE PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
 
+include("${CMAKE_CURRENT_LIST_DIR}/FpkMiniz.cmake")
+target_link_libraries(FreeIDE PRIVATE freeide_fpk_miniz)
+get_target_property(fpk_miniz_license freeide_fpk_miniz FREEIDE_MINIZ_LICENSE)
+
 set(pluginkit_license "${freeide_pluginkit_SOURCE_DIR}/LICENSE")
 if (WIN32)
     add_custom_command(TARGET FreeIDE POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:HuxerUI::huxerui>" "$<TARGET_FILE_DIR:FreeIDE>"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${pluginkit_license}"
             "$<TARGET_FILE_DIR:FreeIDE>/LICENSE-Lib-PluginKit.txt"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${fpk_miniz_license}"
+            "$<TARGET_FILE_DIR:FreeIDE>/LICENSE-miniz.txt"
         VERBATIM)
     if (HUXERUI_PACKAGE)
         get_target_property(app_install_component FreeIDE HUXERUI_APPLICATION_INSTALL_COMPONENT)
         install(FILES "${pluginkit_license}" DESTINATION . RENAME LICENSE-Lib-PluginKit.txt
+            COMPONENT "${app_install_component}")
+        install(FILES "${fpk_miniz_license}" DESTINATION . RENAME LICENSE-miniz.txt
             COMPONENT "${app_install_component}")
     endif ()
 endif ()
@@ -92,7 +100,8 @@ add_custom_target(FreeIDE-plugin-sdk
         "${CMAKE_CURRENT_LIST_DIR}/freeide_contract_identity.h"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_file_handler.h"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_icon_theme.h"
-        "${CMAKE_CURRENT_LIST_DIR}/freeide_side_panel.h" "${sdk_directory}"
+        "${CMAKE_CURRENT_LIST_DIR}/freeide_side_panel.h"
+        "${CMAKE_CURRENT_LIST_DIR}/pack_fpk.py" "${sdk_directory}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${pluginkit_license}"
         "${sdk_directory}/LICENSE-Lib-PluginKit.txt"
     DEPENDS "${sdk_directory}/cpp-abi.txt"

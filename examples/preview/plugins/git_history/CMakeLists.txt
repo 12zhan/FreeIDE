@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FreeIDEGitHistory VERSION 0.1.0 LANGUAGES C CXX)
+project(FreeIDEGitHistory VERSION 0.1.1 LANGUAGES C CXX)
 
 include(FetchContent)
 # libgit2 declares an older policy baseline. Keep the options below effective.
@@ -52,7 +52,8 @@ endforeach ()
 include("${FREEIDE_PLUGIN_SDK}/PluginKit.cmake")
 
 add_library(freeide-git-history MODULE panel.cpp repository_source.cpp git_history.cpp)
-set_target_properties(freeide-git-history PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+# HuxerUI service and environment lookups use shared C++ type identities.
+# Keep plugin RTTI visible so Android can resolve it to the host runtime's RTTI.
 if (MSVC)
     target_compile_options(freeide-git-history PRIVATE /utf-8)
 endif ()

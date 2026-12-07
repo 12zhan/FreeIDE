@@ -1,0 +1,80 @@
+name: Desktop build and package
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.slug }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            slug: linux-x86_64
+          - os: windows-2022
+            slug: windows-x86_64
+          - os: macos-15
+            slug: macos-arm64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Linux desktop and packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            pkg-config ninja-build libgtk-4-dev libepoxy-dev libsoup-3.0-dev \
+            libpango1.0-dev libfontconfig-dev patchelf binutils dpkg-dev rpm \
+            squashfs-tools desktop-file-utils libfuse2t64 curl ca-certificates
+          curl --fail --location --retry 3 \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+            -o "$RUNNER_TEMP/appimagetool"
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          sudo mv "$RUNNER_TEMP/appimagetool" /usr/local/bin/appimagetool
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
+
+      - uses: mcpp-community/setup-mcpp@v1.0.1
+        with:
+          version: '2026.11.27.1'
+          xlings-version: '2026.12.5.1'
+          cache: 'false'
+
+      - name: Install HuxerUI 0.5.5 SDK
+        run: |
+          set -euo pipefail
+          xlings install xim:huxerui@0.5.5 --yes --agent --use
+          huxerui --version
+
+      - name: Package desktop deliverables
+        env:
+          DESKTOP_SLUG: ${{ matrix.slug }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/package_desktop.py "$DESKTOP_SLUG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FreeIDE-${{ matrix.slug }}
+          path: dist/FreeIDE-*
+          if-no-files-found: error
+          retention-days: 14

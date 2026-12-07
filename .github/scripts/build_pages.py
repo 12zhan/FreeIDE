@@ -1,0 +1,189 @@
+"""Build the FreeIDE Pages download site and signed Linux repositories from public stable Releases."""
+
+import argparse
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from urllib.parse import quote
+
+
+STABLE_VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+LABELS = {
+    "windows-x86_64-setup.exe": "Windows x86_64 · EXE 安装包",
+    "windows-x86_64.zip": "Windows x86_64 · 便携 ZIP",
+    "linux-x86_64.tar.xz": "Linux x86_64 · 便携归档 (tar.xz)",
+    "linux-x86_64.AppImage": "Linux x86_64 · AppImage",
+    "linux-amd64.deb": "Debian / Ubuntu amd64 · deb",
+    "linux-x86_64.rpm": "Fedora / RPM x86_64 · rpm",
+    "macos-arm64.dmg": "macOS arm64 · DMG 镜像",
+    "macos-arm64.tar.xz": "macOS arm64 · 归档 (tar.xz)",
+    "android-arm64.apk": "Android arm64 · APK",
+    "ios-arm64-unsigned.ipa": "iOS arm64 · 未签名 IPA（需自行签名）",
+}
+
+
+def stable_releases(releases):
+    selected = []
+    tags = set()
+    for release in releases:
+        if release.get("draft") or release.get("prerelease"):
+            continue
+        tag = release["tag_name"]
+        if not STABLE_VERSION.fullmatch(tag):
+            continue
+        if tag in tags:
+            raise ValueError(f"Duplicate stable release: {tag}")
+        tags.add(tag)
+        selected.append(release)
+    return sorted(selected, key=lambda item: tuple(map(int, item["tag_name"][1:].split("."))), reverse=True)
+
+
+def parse_checksums(text):
+    sums = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+-]*)", line)
+        if match is None or match[2] in sums:
+            raise ValueError("Malformed or duplicate SHA256SUMS entry")
+        sums[match[2]] = match[1]
+    if not sums:
+        raise ValueError("Empty SHA256SUMS")
+    return sums
+
+
+def verify_package(path, expected):
+    if not path.is_file() or path.is_symlink() or path.stat().st_size == 0:
+        raise ValueError(f"Missing, empty or symlinked release asset: {path}")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != expected:
+        raise ValueError(f"Release checksum mismatch: {path.name}")
+
+
+def download_assets(repository, release, destination, names):
+    command = ["gh", "release", "download", release["tag_name"], "--repo", repository, "--dir", str(destination)]
+    for name in names:
+        command += ["--pattern", name]
+    subprocess.run(command, check=True)
+
+
+def collect_releases(repository, releases, directory):
+    """Download only repository packages; leave large portable/mobile binaries on Releases."""
+    selected = stable_releases(releases)
+    for release in selected:
+        version = release["tag_name"][1:]
+        assets = {asset["name"] for asset in release["assets"]}
+        if len(assets) != len(release["assets"]):
+            raise ValueError(f"Duplicate assets in {release['tag_name']}")
+        expected = {f"FreeIDE-{version}-{suffix}" for suffix in LABELS}
+        visible = sorted(assets & expected)
+        if not visible:
+            raise ValueError(f"Stable release has no recognized FreeIDE assets: {version}")
+        native = {f"FreeIDE-{version}-linux-amd64.deb", f"FreeIDE-{version}-linux-x86_64.rpm"}
+        if assets & native and not native <= assets:
+            raise ValueError(f"Incomplete deb/rpm release: {version}")
+        if "SHA256SUMS" not in assets:
+            raise ValueError(f"Missing SHA256SUMS for stable release: {version}")
+        folder = directory / version
+        folder.mkdir(parents=True)
+        download_assets(repository, release, folder, ["SHA256SUMS", *sorted(assets & native)])
+        sums = parse_checksums((folder / "SHA256SUMS").read_text(encoding="utf-8"))
+        if not set(visible) <= sums.keys():
+            raise ValueError(f"Release assets are missing checksums: {version}")
+        for name in sorted(assets & native):
+            verify_package(folder / name, sums[name])
+        release["downloads"] = visible
+    return selected
+
+
+def render_site(repository, base_url, releases, output, fingerprint):
+    source = Path(__file__).resolve().parents[2]
+    shutil.copy2(source / "website" / "style.css", output / "style.css")
+    shutil.copy2(source / "examples" / "preview" / "platform" / "web" / "favicon.svg", output / "icon.svg")
+    shutil.copy2(source / "LICENSE", output / "LICENSE")
+    shutil.copy2(source / "THIRD_PARTY_NOTICES", output / "THIRD_PARTY_NOTICES")
+
+    template = (source / "website" / "index.html").read_text(encoding="utf-8")
+    cards = []
+    if releases:
+        release = releases[0]
+        version = release["tag_name"][1:]
+        status = f"最新稳定版：v{version}。请先核对同一 Release 的 SHA256SUMS。"
+        order = list(LABELS.keys())
+        sorted_downloads = sorted(
+            release["downloads"],
+            key=lambda n: order.index(n.removeprefix(f"FreeIDE-{version}-")),
+        )
+        for name in sorted_downloads:
+            label = LABELS[name.removeprefix(f"FreeIDE-{version}-")]
+            url = f"https://github.com/{repository}/releases/download/v{version}/{quote(name)}"
+            cards.append(
+                f'<li><a href="{html.escape(url, quote=True)}">'
+                f'{html.escape(label)}<span>{html.escape(name)}</span></a></li>'
+            )
+        downloads_html = '<ul class="downloads">\n' + "\n".join(cards) + "\n</ul>"
+    else:
+        status = "暂无公开的稳定 Release；请前往 Releases 页面查看预发布版本或 CI 构建产物。"
+        downloads_html = ""
+
+    fpr_display = fingerprint if fingerprint else "（尚未配置仓库 GPG 签名密钥）"
+    rendered = (
+        template
+        .replace("@REPOSITORY@", html.escape(repository, quote=True))
+        .replace("@BASE_URL@", html.escape(base_url.rstrip("/"), quote=True))
+        .replace("@STATUS@", html.escape(status))
+        .replace("@DOWNLOADS@", downloads_html)
+        .replace("@FINGERPRINT@", html.escape(fpr_display))
+    )
+    (output / "index.html").write_text(rendered, encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repository", required=True)
+    parser.add_argument("--base-url", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--downloads", type=Path, required=True)
+    args = parser.parse_args()
+
+    output = args.output.resolve()
+    downloads = args.downloads.resolve()
+    if output.exists():
+        shutil.rmtree(output)
+    output.mkdir(parents=True)
+    if downloads.exists():
+        shutil.rmtree(downloads)
+    downloads.mkdir(parents=True)
+
+    raw_releases = subprocess.check_output(
+        ["gh", "api", f"repos/{args.repository}/releases", "--paginate"],
+        text=True,
+    )
+    releases_json = json.loads(raw_releases)
+    selected = collect_releases(args.repository, releases_json, downloads)
+
+    fingerprint = os.environ.get("REPOSITORY_GPG_FINGERPRINT", "").strip().upper()
+    render_site(args.repository, args.base_url, selected, output, fingerprint)
+
+    if fingerprint:
+        repo_script = Path(__file__).resolve().parent / "build_repositories.py"
+        subprocess.run(
+            [
+                "python3",
+                str(repo_script),
+                "--input", str(downloads),
+                "--output", str(output),
+                "--base-url", args.base_url,
+            ],
+            check=True,
+        )
+    else:
+        print("::notice::REPOSITORY_GPG_FINGERPRINT is not set; skipping signed APT/RPM repository generation.")
+
+
+if __name__ == "__main__":
+    main()

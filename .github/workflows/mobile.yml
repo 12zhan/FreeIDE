@@ -192,7 +192,7 @@ jobs:
           app="$derived/Build/Products/Release-iphoneos/FreeIDE.app"
           test -d "$app"
           test "$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist")" = iphoneos
-          lipo -verify_arch arm64 "$app/FreeIDE"
+          test "$(xcrun lipo -archs "$app/FreeIDE")" = arm64
           test ! -e "$app/_CodeSignature/CodeResources"
           payload="$RUNNER_TEMP/ipa-stage/Payload"
           mkdir -p "$payload" dist

@@ -67,7 +67,7 @@ huxerui_use_library(${PROJECT_NAME}
 )
 
 # The Android shell's library graph is configured without the Android toolchain.
-if (WIN32 OR ANDROID OR HUXERUI_LIBRARY_GRAPH_ONLY)
+if (WIN32 OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR HUXERUI_LIBRARY_GRAPH_ONLY)
     include(plugin-sdk/PluginKitHost.cmake)
 endif ()
 

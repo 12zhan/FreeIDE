@@ -2550,10 +2550,18 @@ PluginPackagePreview ReadPluginPreview(const fpk::Archive& archive, std::string 
       !freeide::plugins::detail::IsIdentity(version)) throw std::runtime_error("Invalid plugin manifest identity");
 #if defined(_WIN32)
   constexpr auto target = "windows-x86_64-msvc";
-#elif defined(__aarch64__)
+#elif defined(__ANDROID__) && defined(__aarch64__)
   constexpr auto target = "android-arm64-v8a";
-#else
+#elif defined(__ANDROID__)
   constexpr auto target = "android-x86_64";
+#elif defined(__linux__) && defined(__aarch64__)
+  constexpr auto target = "linux-aarch64-gnu";
+#elif defined(__linux__)
+  constexpr auto target = "linux-x86_64-gnu";
+#elif defined(__APPLE__) && defined(__aarch64__)
+  constexpr auto target = "macos-arm64";
+#else
+  constexpr auto target = "macos-x86_64";
 #endif
   if (manifest.at("target") != target) throw std::runtime_error(std::string("Expected a plugin for ") + target);
   const auto modes = manifest.at("execution_modes").get<std::vector<std::string>>();

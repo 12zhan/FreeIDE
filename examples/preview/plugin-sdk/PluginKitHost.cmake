@@ -33,6 +33,9 @@ else ()
     # The desktop project also defines a worker and developer tools.
     set_property(DIRECTORY "${freeide_pluginkit_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
     target_link_libraries(FreeIDE PRIVATE HuxerUI::PluginKit)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_target_properties(FreeIDE PROPERTIES ENABLE_EXPORTS ON)
+    endif ()
 endif ()
 if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC
         AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 19

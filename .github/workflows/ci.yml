@@ -57,7 +57,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            pkg-config ninja-build libgtk-4-dev libepoxy-dev libsoup-3.0-dev \
+            pkg-config ninja-build clang libgtk-4-dev libepoxy-dev libsoup-3.0-dev \
             libpango1.0-dev libfontconfig-dev xvfb
 
       - uses: mcpp-community/setup-mcpp@v1.0.1
@@ -70,6 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           xlings install xim:huxerui@0.5.5 --yes --agent --use
+          echo "HUXERUI_HOME=$HOME/.xlings/data/xpkgs/xim-x-huxerui/0.5.5" >> "$GITHUB_ENV"
           huxerui --version
 
       - name: Configure and build tests
@@ -78,6 +79,8 @@ jobs:
           PKG_CONFIG_PATH="$HOME/.xlings/subos/current/usr/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
           cmake -S . -B build-tests -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
             -DHUXERUI_HOME="$HUXERUI_HOME" \
             -DHUXERUI_RICHEDITOR_BUILD_TESTS=ON
           cmake --build build-tests --parallel

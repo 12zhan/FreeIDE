@@ -35,6 +35,37 @@ huxerui run macos --config debug
 huxerui run android --config debug --abi arm64-v8a --java-home "$(/usr/libexec/java_home -v 17)"
 ```
 
+### Build from a separate app directory
+
+Copy this directory as the app source root, keeping its platform directories, resources, and plugin SDK sources together. Include the repository's [LICENSE](<../../LICENSE>) and [THIRD_PARTY_NOTICES](<../../THIRD_PARTY_NOTICES>) at the new app root for Linux DEB/RPM packages.
+
+| Dependency | Default in this repository | Use a local checkout | Fetch the pinned source |
+| --- | --- | --- | --- |
+| Lib-RichEditor | Repository root | `FOLIO_RICHEDITOR_SOURCE_DIR` | `FOLIO_FETCH_RICHEDITOR=ON` |
+| Lib-CodeEditor | `third_party/Lib-CodeEditor` submodule | `FOLIO_CODEEDITOR_SOURCE_DIR` | `FOLIO_FETCH_CODEEDITOR=ON` |
+
+Choose each dependency independently using CMake cache options (`-D`) or the corresponding environment variables. A nonempty CMake cache value takes precedence over the environment variable of the same name. An explicit checkout takes precedence over fetching. Use absolute paths for external checkouts and initialize Lib-CodeEditor's submodules recursively. The pinned fetch initializes the required SweetEditor and SweetLine submodules automatically.
+
+For example, configure and build the extracted app on Linux with both pins and an installed HuxerUI SDK. Use the SDK's supported compiler and Linux system development dependencies, including GTK 4.14 or later.
+
+```sh
+CC=clang-19 CXX=clang++-19 cmake -S /path/to/freeide-app -B /path/to/build -G Ninja \
+  -DHUXERUI_HOME=/path/to/huxerui-sdk \
+  -DFOLIO_FETCH_RICHEDITOR=ON -DFOLIO_FETCH_CODEEDITOR=ON \
+  -DFOLIO_BUILD_MATH_RENDERER=OFF
+cmake --build /path/to/build --target FreeIDE
+```
+
+When using `huxerui` to build or package, export the same values in the invoking shell so library graph discovery and the native build use the same editor choices. Start with clean build directories if they contain different explicit CMake overrides. This applies to Android's Gradle build and iOS's Xcode build. For example, run this from the extracted app root with the Android SDK and NDK configured.
+
+```sh
+FOLIO_FETCH_RICHEDITOR=ON FOLIO_FETCH_CODEEDITOR=ON \
+  ORG_GRADLE_PROJECT_folioBuildMathRenderer=OFF \
+  huxerui build android --sdk "$HUXERUI_HOME" --abi arm64-v8a --config release
+```
+
+The Lib-CodeEditor fetch uses upstream commit `4e67fd0c33a927f49727f22b90b02862ddd7d3ab`, matching the repository's submodule. The Lib-RichEditor fetch temporarily uses the compatible sources in FreeIDE commit `0da85d53117bca2f12f43399e41225c0706a21af`. Upstream Lib-RichEditor at `3fab32d` lacks FreeIDE's custom syntax API and Windows SweetLine profile fix. Move both changes upstream before switching to a verified upstream Lib-RichEditor pin.
+
 ## Native plugins
 
 FreeIDE supports in-process file handlers, icon themes, and side panels on Windows and Android. Use CMake 3.24 or later. Build the `FreeIDE-plugin-sdk` target to publish the headers and ABI stamp for your platform. Android plugin builds also use the shared runtime published by that target and `ANDROID_STL=c++_shared`. See the [standalone `.note` example](plugins/note/README.md) for a Windows file handler.

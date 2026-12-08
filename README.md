@@ -12,7 +12,7 @@ cd examples/preview
 ORG_GRADLE_PROJECT_folioBuildMathRenderer=OFF huxerui build android --abi arm64-v8a --config release
 ```
 
-See the [FreeIDE app guide](examples/preview/README.md) for other platforms and editor settings. Lib-CodeEditor remains a pinned upstream dependency. Its component license is pending according to the upstream README.
+See the [FreeIDE app guide](<examples/preview/README.md#build-from-a-separate-app-directory>) to build the app separately with pinned sources or local editor checkouts. The [app guide](<examples/preview/README.md>) also covers other platforms and editor settings. Lib-CodeEditor's component license is pending according to its upstream README.
 
 ## Rich-text library reference
 

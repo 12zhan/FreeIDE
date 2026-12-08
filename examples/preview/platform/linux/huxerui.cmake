@@ -55,7 +55,16 @@ set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
 set(HUXERUI_PACKAGE_APP_DIRECTORY "@package_directory@")
 set(CPACK_PRE_BUILD_SCRIPTS "@CMAKE_CURRENT_FUNCTION_LIST_DIR@/package/rpm_dependencies.cmake")
 ]=] @ONLY)
-        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE" "${CMAKE_CURRENT_SOURCE_DIR}/../../THIRD_PARTY_NOTICES"
+        # An extracted app carries the notices at its root. The monorepo keeps
+        # them at the repository root.
+        set(notice_directory "${CMAKE_CURRENT_SOURCE_DIR}")
+        if (NOT EXISTS "${notice_directory}/LICENSE" OR NOT EXISTS "${notice_directory}/THIRD_PARTY_NOTICES")
+            set(notice_directory "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+        endif ()
+        if (NOT EXISTS "${notice_directory}/LICENSE" OR NOT EXISTS "${notice_directory}/THIRD_PARTY_NOTICES")
+            message(FATAL_ERROR "Linux system packages require LICENSE and THIRD_PARTY_NOTICES in the extracted FreeIDE app root")
+        endif ()
+        install(FILES "${notice_directory}/LICENSE" "${notice_directory}/THIRD_PARTY_NOTICES"
                 DESTINATION usr/share/doc/freeide COMPONENT "${install_component}")
         return()
     endif ()

@@ -1,4 +1,28 @@
 {
   "schema_version": 1,
-  "plugins": []
+  "plugins": [
+    {
+      "id": "freeide.example.side-panel",
+      "version": "0.1.0",
+      "description": "Adds independent counter panels to the left and right sides of the FreeIDE workbench.",
+      "author": "FreeIDE contributors",
+      "repository": "https://github.com/12zhan/FreeIDE",
+      "artifacts": [
+        {
+          "target": "android-arm64-v8a",
+          "host_version": "0.1.0",
+          "cpp_abi": "android-15f57a4f4698df409318d69c-29.0-arm64-v8a-release:libc++=1",
+          "url": "https://github.com/12zhan/FreeIDE/releases/download/plugin-side-panel-v0.1.0/side-panel-0.1.0-android-arm64.fpk",
+          "sha256": "4ae16fba836199fb2529cf2ba2a5a6a9e9cb6c364bef7dc4421b3040e587d595"
+        },
+        {
+          "target": "windows-x86_64-msvc",
+          "host_version": "0.1.0",
+          "cpp_abi": "release-0.5.5:msvc=143:iterators=0:dynamic-crt",
+          "url": "https://github.com/12zhan/FreeIDE/releases/download/plugin-side-panel-v0.1.0/side-panel-0.1.0-windows-x64.fpk",
+          "sha256": "155a5080e6cb3979c5e2e7e90b9c0175c8555d499fbb9bd8e1fa6bbbf7b00806"
+        }
+      ]
+    }
+  ]
 }

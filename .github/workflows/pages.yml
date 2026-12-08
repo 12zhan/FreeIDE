@@ -1,0 +1,127 @@
+name: GitHub Pages and signed Linux repositories
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'website/**'
+      - '.github/scripts/build_pages.py'
+      - '.github/scripts/build_repositories.py'
+      - '.github/workflows/pages.yml'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES'
+      - 'examples/preview/platform/web/favicon.svg'
+  release:
+    types: [published, edited, deleted]
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freeide-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    name: Build signed repositories and download site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/configure-pages@v5
+        id: pages
+
+      - name: Install native repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            binutils apt-utils dpkg-dev rpm rpm2cpio cpio createrepo-c gnupg
+
+      - name: Import repository signing key (if configured)
+        env:
+          PRIVATE_KEY: ${{ secrets.REPOSITORY_GPG_PRIVATE_KEY }}
+          GNUPGHOME: ${{ runner.temp }}/freeide-gnupg
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${PRIVATE_KEY:-}" ]; then
+            echo "::notice::REPOSITORY_GPG_PRIVATE_KEY secret is not configured; Pages will deploy without signed APT/RPM repositories."
+            exit 0
+          fi
+          install -d -m 0700 "$GNUPGHOME"
+          printf '%s\n' "$PRIVATE_KEY" | gpg --batch --import
+          actual=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" {print $10; exit}')
+          if [ -z "$actual" ]; then
+            echo 'Imported GPG private key has no fingerprint' >&2
+            exit 1
+          fi
+          if [ -f website/freeide.asc ]; then
+            expected=$(gpg --batch --show-keys --with-colons website/freeide.asc | awk -F: '$1 == "fpr" {print $10; exit}')
+            if [ -n "$expected" ] && [ "$actual" != "$expected" ]; then
+              echo 'Signing key does not match committed website/freeide.asc' >&2
+              exit 1
+            fi
+          fi
+          printf 'GNUPGHOME=%s\nREPOSITORY_GPG_FINGERPRINT=%s\n' "$GNUPGHOME" "$actual" >> "$GITHUB_ENV"
+
+      - name: Build Pages site and Linux repositories from stable Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+          REPOSITORY_GPG_PASSPHRASE: ${{ secrets.REPOSITORY_GPG_PASSPHRASE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/build_pages.py \
+            --repository "$REPOSITORY" \
+            --base-url "$BASE_URL" \
+            --output _site \
+            --downloads "$RUNNER_TEMP/freeide-release-downloads"
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Remove imported signing key
+        if: always()
+        env:
+          GNUPGHOME: ${{ runner.temp }}/freeide-gnupg
+        run: |
+          gpgconf --kill gpg-agent || true
+          rm -rf "$GNUPGHOME"
+
+  deploy:
+    name: Deploy GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment

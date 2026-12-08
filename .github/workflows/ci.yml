@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freeide-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflows:
+    name: Check workflow syntax and scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate GitHub Actions workflows
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive=actionlint_1.7.12_linux_amd64.tar.gz
+          gh release download v1.7.12 --repo rhysd/actionlint --pattern "$archive" --dir "$RUNNER_TEMP"
+          (cd "$RUNNER_TEMP" && echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+
+      - name: Check Python packaging and repository helpers
+        run: |
+          python3 -m py_compile .github/scripts/*.py
+          python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+  cpp-tests:
+    name: Build and run C++ tests
+    needs: workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Linux test dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            pkg-config ninja-build libgtk-4-dev libepoxy-dev libsoup-3.0-dev \
+            libpango1.0-dev libfontconfig-dev xvfb
+
+      - uses: mcpp-community/setup-mcpp@v1.0.1
+        with:
+          version: '2026.11.27.1'
+          xlings-version: '2026.12.5.1'
+          cache: 'false'
+
+      - name: Install HuxerUI 0.5.5 SDK
+        run: |
+          set -euo pipefail
+          xlings install xim:huxerui@0.5.5 --yes --agent --use
+          huxerui --version
+
+      - name: Configure and build tests
+        run: |
+          set -euo pipefail
+          PKG_CONFIG_PATH="$HOME/.xlings/subos/current/usr/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+          cmake -S . -B build-tests -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHUXERUI_HOME="$HUXERUI_HOME" \
+            -DHUXERUI_RICHEDITOR_BUILD_TESTS=ON
+          cmake --build build-tests --parallel
+
+      - name: Run CTest suite
+        run: xvfb-run -a ctest --test-dir build-tests --output-on-failure --no-tests=error --timeout 300
+
+  desktop:
+    name: Build and package desktop platforms
+    needs: workflows
+    uses: ./.github/workflows/desktop.yml
+
+  mobile:
+    name: Build and package mobile platforms
+    needs: workflows
+    uses: ./.github/workflows/mobile.yml
+    with:
+      release: false

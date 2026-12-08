@@ -15,9 +15,10 @@ struct PluginPackagePreview {
   std::string version;
   std::string target;
   std::vector<std::string> extensions;
+  std::string installed_version;
 };
 
-enum class PluginInstallPhase { Extracting, Validating, Installing, Installed, Failed };
+enum class PluginInstallPhase { Extracting, Validating, Installing, Installed, RestartRequired, Failed };
 
 struct PluginInstallStatus {
   std::string filename;

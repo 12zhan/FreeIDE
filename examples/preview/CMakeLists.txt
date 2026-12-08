@@ -54,13 +54,74 @@ huxerui_add_app(${PROJECT_NAME}
 
 huxerui_configure_project_app(${PROJECT_NAME})
 
+include(FetchContent)
+
+function(freeide_resolve_editor_source editor name default_path repository commit output_variable)
+    set(source_option "FOLIO_${editor}_SOURCE_DIR")
+    set(fetch_option "FOLIO_FETCH_${editor}")
+    set(${source_option} "" CACHE PATH "Source checkout of ${name}")
+    set(${fetch_option} "" CACHE BOOL "Fetch FreeIDE's pinned ${name} source")
+
+    # The HuxerUI CLI discovers the mobile library graph in a separate CMake
+    # configure. Environment variables can supply the same choices to both.
+    set(source_dir "${${source_option}}")
+    if (source_dir STREQUAL "")
+        set(source_dir "$ENV{${source_option}}")
+    endif ()
+    set(fetch_source "${${fetch_option}}")
+    if (fetch_source STREQUAL "")
+        set(fetch_source "$ENV{${fetch_option}}")
+    endif ()
+
+    if (source_dir STREQUAL "")
+        if (fetch_source)
+            string(TOLOWER "freeide_${editor}" content_name)
+            # Populate first so the iOS simdutf override can run before
+            # HuxerUI adds the source directory and registers it in the graph.
+            FetchContent_Declare(${content_name}
+                    GIT_REPOSITORY "${repository}"
+                    GIT_TAG "${commit}"
+                    GIT_SUBMODULES "${ARGN}"
+                    GIT_SUBMODULES_RECURSE TRUE
+                    SOURCE_SUBDIR _freeide_source_only
+            )
+            FetchContent_MakeAvailable(${content_name})
+            FetchContent_GetProperties(${content_name} SOURCE_DIR source_dir)
+        else ()
+            set(source_dir "${default_path}")
+        endif ()
+    endif ()
+
+    cmake_path(ABSOLUTE_PATH source_dir BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+    file(REAL_PATH "${source_dir}" source_dir)
+    if (NOT EXISTS "${source_dir}/CMakeLists.txt")
+        set(source_hint "Set ${source_option} to a checkout or enable ${fetch_option}.")
+        if (editor STREQUAL "CODEEDITOR")
+            string(APPEND source_hint " For the in-repository default, initialize submodules recursively.")
+        endif ()
+        message(FATAL_ERROR "${name} source checkout not found at '${source_dir}'. ${source_hint}")
+    endif ()
+    set(${output_variable} "${source_dir}" PARENT_SCOPE)
+endfunction()
+
+# Switch this pin to upstream Lib-RichEditor once it includes the custom syntax
+# API and the Windows SweetLine profile fix used by FreeIDE.
+freeide_resolve_editor_source(RICHEDITOR Lib-RichEditor "../.."
+        https://github.com/12zhan/FreeIDE.git 0da85d53117bca2f12f43399e41225c0706a21af
+        freeide_richeditor_source_dir)
+freeide_resolve_editor_source(CODEEDITOR Lib-CodeEditor "../../third_party/Lib-CodeEditor"
+        https://github.com/HuxerUI/Lib-CodeEditor.git 4e67fd0c33a927f49727f22b90b02862ddd7d3ab
+        freeide_codeeditor_source_dir 3dparty/SweetEditor 3dparty/SweetLine)
+if (NOT EXISTS "${freeide_codeeditor_source_dir}/3dparty/SweetEditor/CMakeLists.txt")
+    message(FATAL_ERROR "Lib-CodeEditor at '${freeide_codeeditor_source_dir}' is missing SweetEditor. "
+            "Run git submodule update --init --recursive in the Lib-CodeEditor checkout.")
+endif ()
+
 huxerui_use_library(${PROJECT_NAME}
         TARGET HuxerUI::RichEditor
-        PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+        PATH "${freeide_richeditor_source_dir}"
 )
 
-set(FOLIO_CODEEDITOR_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/Lib-CodeEditor"
-        CACHE PATH "Source checkout of Lib-CodeEditor")
 if (IOS AND NOT HUXERUI_LIBRARY_GRAPH_ONLY AND NOT TARGET SweetEditor3p::Simdutf)
     # Xcode passes an SDK path such as iPhoneSimulator26.2.sdk. The pinned
     # SweetEditor compares that path case-sensitively and would pick the device archive.
@@ -69,7 +130,7 @@ if (IOS AND NOT HUXERUI_LIBRARY_GRAPH_ONLY AND NOT TARGET SweetEditor3p::Simdutf
     if (folio_ios_sdk MATCHES "iphonesimulator")
         set(folio_simdutf_arch "simulator-${folio_simdutf_arch}")
     endif ()
-    set(folio_simdutf_dir "${FOLIO_CODEEDITOR_SOURCE_DIR}/3dparty/SweetEditor/3dparty/simdutf")
+    set(folio_simdutf_dir "${freeide_codeeditor_source_dir}/3dparty/SweetEditor/3dparty/simdutf")
     set(folio_simdutf_archive "${folio_simdutf_dir}/lib/ios/${folio_simdutf_arch}/release/libsimdutf.a")
     if (NOT EXISTS "${folio_simdutf_archive}")
         message(FATAL_ERROR "Missing simdutf archive for ${CMAKE_OSX_SYSROOT}: ${folio_simdutf_archive}")
@@ -82,7 +143,7 @@ if (IOS AND NOT HUXERUI_LIBRARY_GRAPH_ONLY AND NOT TARGET SweetEditor3p::Simdutf
 endif ()
 huxerui_use_library(${PROJECT_NAME}
         TARGET HuxerUI::CodeEditor
-        PATH "${FOLIO_CODEEDITOR_SOURCE_DIR}"
+        PATH "${freeide_codeeditor_source_dir}"
 )
 
 # The Android shell's library graph is configured without the Android toolchain.

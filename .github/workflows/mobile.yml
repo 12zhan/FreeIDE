@@ -135,6 +135,16 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Package Android plugin SDK
+        run: python3 .github/scripts/package_plugin_sdk.py android-arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FreeIDE-plugin-sdk-android-arm64
+          path: dist/FreeIDE-plugin-sdk-*-android-arm64.zip
+          if-no-files-found: error
+          retention-days: 14
+
   ios:
     name: ios-arm64
     runs-on: macos-15

@@ -46,6 +46,7 @@ StringResource PhaseLabel(PluginInstallPhase phase) {
     case PluginInstallPhase::Validating: return l10n::plugins_validating;
     case PluginInstallPhase::Installing: return l10n::plugins_installing;
     case PluginInstallPhase::Installed: return l10n::plugins_installed;
+    case PluginInstallPhase::RestartRequired: return l10n::plugins_restart_required;
     case PluginInstallPhase::Failed: return l10n::plugins_install_failed;
   }
   return l10n::plugins_installing;
@@ -75,7 +76,7 @@ View PluginInstallConfirmation(DialogContext context, PluginPackagePreview packa
           .With(ScrollBar()),
       Column{Divider(), DialogActions(theme,
           Button(l10n::cancel).OnClick([context, cancel] { if (context.Dismiss()) cancel(); }).With(safe_action),
-          Button(l10n::plugins_confirm_install).OnClick([context, install] { if (context.Dismiss()) install(); }))}
+          Button(package.installed_version.empty() ? l10n::plugins_confirm_install : l10n::plugins_confirm_update).OnClick([context, install] { if (context.Dismiss()) install(); }))}
           .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)),
       theme, 460.0F).Key("plugin-install-confirmation");
 }

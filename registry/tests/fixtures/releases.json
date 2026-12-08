@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "fixture.only",
+      "version": "0.10.0",
+      "description": "测试记录",
+      "author": "Registry tests",
+      "repository": "https://example.invalid/registry-fixture",
+      "artifacts": [
+        {
+          "target": "windows-x86_64-msvc",
+          "host_version": "0.1.0",
+          "cpp_abi": "fixture:windows",
+          "url": "https://example.invalid/registry-fixture/fixture-windows.fpk?download=1",
+          "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        },
+        {
+          "target": "android-arm64-v8a",
+          "host_version": "0.1.0",
+          "cpp_abi": "fixture:android",
+          "url": "https://example.invalid/registry-fixture/fixture-android.fpk",
+          "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }
+      ]
+    },
+    {
+      "id": "fixture.only",
+      "version": "0.2.0",
+      "description": "Earlier test release",
+      "author": "Registry tests",
+      "repository": "https://example.invalid/registry-fixture",
+      "artifacts": [
+        {
+          "target": "windows-x86_64-msvc",
+          "host_version": "0.1.0",
+          "cpp_abi": "fixture:windows",
+          "url": "https://example.invalid/registry-fixture/fixture-old.fpk",
+          "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        }
+      ]
+    }
+  ]
+}

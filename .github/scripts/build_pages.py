@@ -1,4 +1,4 @@
-"""Build the FreeIDE Pages download site and signed Linux repositories from public stable Releases."""
+"""Build the FreeIDE download site, signed Linux repositories, and plugin registry."""
 
 import argparse
 import hashlib
@@ -171,6 +171,14 @@ def main():
     downloads = args.downloads.resolve()
     if output == downloads or output.is_relative_to(downloads) or downloads.is_relative_to(output):
         parser.error("--output and --downloads must be separate directories")
+
+    from build_plugin_registry import REGISTRY, build_index
+
+    try:
+        plugin_index = build_index(REGISTRY / "plugins.json")
+    except (OSError, ValueError) as error:
+        parser.error(f"Plugin registry: {error}")
+
     if output.exists():
         shutil.rmtree(output)
     output.mkdir(parents=True)
@@ -202,6 +210,7 @@ def main():
     else:
         print("::notice::Signed repositories require a signing key and stable Linux packages.")
     render_site(args.repository, args.base_url, selected, output, fingerprint if has_native_packages else "")
+    (output / "plugins.json").write_bytes(plugin_index)
 
 
 if __name__ == "__main__":

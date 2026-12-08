@@ -5,12 +5,22 @@ on:
     branches: [main]
     paths:
       - 'website/**'
+      - 'registry/**'
       - '.github/scripts/build_pages.py'
+      - '.github/scripts/build_plugin_registry.py'
       - '.github/scripts/build_repositories.py'
       - '.github/workflows/pages.yml'
       - 'LICENSE'
       - 'THIRD_PARTY_NOTICES'
       - 'examples/preview/platform/web/favicon.svg'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'registry/**'
+      - 'website/index.html'
+      - '.github/scripts/build_pages.py'
+      - '.github/scripts/build_plugin_registry.py'
+      - '.github/workflows/pages.yml'
   release:
     types: [published, edited, deleted]
   workflow_run:
@@ -22,16 +32,33 @@ permissions:
   contents: read
 
 concurrency:
-  group: freeide-pages
+  group: ${{ github.event_name == 'pull_request' && format('freeide-pages-pr-{0}', github.event.pull_request.number) || 'freeide-pages' }}
   cancel-in-progress: false
 
 jobs:
+  validate-plugin-registry:
+    if: github.event_name == 'pull_request'
+    name: Validate plugin registry
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install -r registry/requirements.txt
+      - run: python3 .github/scripts/build_plugin_registry.py
+      - run: python3 -m unittest discover -s registry/tests -v
+
   build:
     if: >-
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     name: Build signed repositories and download site
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -47,6 +74,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Install and test plugin registry validator
+        run: |
+          python3 -m pip install -r registry/requirements.txt
+          python3 -m unittest discover -s registry/tests -v
 
       - uses: actions/configure-pages@v5
         id: pages

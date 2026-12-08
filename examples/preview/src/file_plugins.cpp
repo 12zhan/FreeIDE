@@ -61,13 +61,15 @@ SidePanelInfo ReadSidePanel(const hpk::ExtensionInfo& extension) {
       std::ranges::any_of(title, [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
     throw std::invalid_argument("A side panel needs a single-line title of at most 128 UTF-8 bytes.");
   }
-  if (side != "left" && side != "right") {
-    throw std::invalid_argument("A side panel must declare side 'left' or 'right'.");
+  if (side != "left" && side != "right" && side != "bottom") {
+    throw std::invalid_argument("A side panel must declare side 'left', 'right', or 'bottom'.");
   }
   if (!icon.empty() && !freeide::plugins::detail::IsIdentity(icon)) {
     throw std::invalid_argument("A side panel icon must be a valid icon name.");
   }
-  return {extension.PluginId() + ':' + id, title, side == "left" ? SidePanelSide::Left : SidePanelSide::Right, icon};
+  const auto placement = side == "left" ? SidePanelSide::Left
+      : (side == "right" ? SidePanelSide::Right : SidePanelSide::Bottom);
+  return {extension.PluginId() + ':' + id, title, placement, icon};
 }
 
 std::size_t MatchLength(const FilePluginRule& rule, std::string_view name) {

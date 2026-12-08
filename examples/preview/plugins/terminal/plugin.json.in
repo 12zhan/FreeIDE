@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "freeide.terminal",
+  "version": "@PROJECT_VERSION@",
+  "target": "@package_target@",
+  "execution_modes": ["in_process"],
+  "cpp_abi": "@cpp_abi@",
+  "extensions": [
+    {
+      "point": "freeide.side-panels",
+      "metadata": {"id": "terminal", "title": "Terminal", "side": "bottom", "icon": "code"}
+    }
+  ]
+}

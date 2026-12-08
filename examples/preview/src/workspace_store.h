@@ -58,6 +58,8 @@ struct WorkspaceWindowRecord {
   std::string left_panel;
   std::string right_panel;
   float right_panel_width = 260.0F;
+  std::string bottom_panel;
+  float bottom_panel_height = 240.0F;
   bool operator==(const WorkspaceWindowRecord&) const = default;
 };
 

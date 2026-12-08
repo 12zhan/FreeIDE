@@ -42,6 +42,7 @@ huxerui::FontFamily CodeFontFamily(const EditorSettings& settings);
 /// Application preferences shared across windows, independent of documents and editor history.
 struct FolioSettings {
   std::string theme{"parchment"};
+  std::string language;
   int ui_font_percent = 100;
   EditorSettings editor;
   ShortcutOverrides shortcuts;

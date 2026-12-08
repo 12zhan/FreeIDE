@@ -5343,6 +5343,36 @@ void InstallFolioWithWorkspace(ApplicationContext& context, std::shared_ptr<Work
   const auto folio = std::make_shared<FolioState>();
   context.Provide(folio);
   const auto application = UseApplication();
+  if (!store) {
+    try {
+      const auto tray = application.SystemTray();
+      if (tray.IsAvailable()) {
+        const auto show_or_open = [folio, application] {
+          for (const auto& weak_ws : folio->windows) {
+            if (const auto ws = weak_ws.lock(); ws && ws->window) {
+              ws->window->Show();
+              ws->window->Activate();
+              return;
+            }
+          }
+          application.OpenWindow(App, FolioWindowOptions());
+        };
+        tray.OnActivate(show_or_open);
+        std::vector<MenuEntry> menu;
+        menu.emplace_back(MenuItem(l10n::tray_show_window, show_or_open));
+        if (application.SupportsMultipleWindows()) {
+          menu.emplace_back(MenuItem(l10n::new_window, [application] {
+            application.OpenWindow(App, FolioWindowOptions());
+          }));
+        }
+        menu.emplace_back(MenuSection{});
+        menu.emplace_back(MenuItem(l10n::tray_quit, [application] { application.Quit(); }));
+        tray.Show(app::images::tray_icon, {.tooltip = FREEIDE_APP_NAME, .menu = std::move(menu)});
+      }
+    } catch (const std::exception&) {
+      // Hosts without tray support remain functional without a tray icon.
+    }
+  }
   try {
     if (!data_directory) {
       data_directory = application.Directories().data_directory;

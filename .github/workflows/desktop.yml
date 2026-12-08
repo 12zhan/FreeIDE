@@ -54,7 +54,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/patchelf"
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/patchelf"
           "$RUNNER_TEMP/patchelf/bin/patchelf" --version
-          echo "$RUNNER_TEMP/patchelf/bin" >> "$GITHUB_PATH"
           curl --fail --location --retry 3 \
             "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage" \
             -o "$RUNNER_TEMP/appimagetool"
@@ -86,6 +85,13 @@ jobs:
           DESKTOP_SLUG: ${{ matrix.slug }}
         run: |
           set -euo pipefail
+          if [[ "$DESKTOP_SLUG" == linux-* ]]; then
+            tools="$RUNNER_TEMP/patchelf/bin"
+            export PATH="$tools:$PATH"
+            # The CLI prepends its own CMake directory, which may contain an older patchelf.
+            export CMAKE_PROGRAM_PATH="$tools${CMAKE_PROGRAM_PATH:+:$CMAKE_PROGRAM_PATH}"
+            "$tools/patchelf" --version
+          fi
           python3 .github/scripts/package_desktop.py "$DESKTOP_SLUG"
 
       - uses: actions/upload-artifact@v4

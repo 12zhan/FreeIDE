@@ -72,6 +72,10 @@ jobs:
         run: |
           set -euo pipefail
           xlings install xim:huxerui@0.5.5 --yes --agent --use
+          echo "HUXERUI_HOME=$HOME/.xlings/data/xpkgs/xim-x-huxerui/0.5.5" >> "$GITHUB_ENV"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            echo "CXXFLAGS=-fexperimental-library" >> "$GITHUB_ENV"
+          fi
           huxerui --version
 
       - name: Package desktop deliverables

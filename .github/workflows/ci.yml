@@ -70,6 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           xlings install xim:huxerui@0.5.5 --yes --agent --use
+          echo "HUXERUI_HOME=$HOME/.xlings/data/xpkgs/xim-x-huxerui/0.5.5" >> "$GITHUB_ENV"
           huxerui --version
 
       - name: Configure and build tests

@@ -70,6 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           xlings install xim:huxerui@0.5.5 --yes --agent --use
+          echo "HUXERUI_HOME=$HOME/.xlings/data/xpkgs/xim-x-huxerui/0.5.5" >> "$GITHUB_ENV"
           huxerui --version
 
       - name: Build Android arm64 APK
@@ -168,6 +169,7 @@ jobs:
         run: |
           set -euo pipefail
           xlings install xim:huxerui@0.5.5 --yes --agent --use
+          echo "HUXERUI_HOME=$HOME/.xlings/data/xpkgs/xim-x-huxerui/0.5.5" >> "$GITHUB_ENV"
           huxerui --version
 
       - name: Build unsigned iOS arm64 device app and package IPA
@@ -175,7 +177,7 @@ jobs:
           set -euo pipefail
           version=$(python3 -c "import re; from pathlib import Path; print(re.search(r'project\(\s*FreeIDE\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)', Path('examples/preview/CMakeLists.txt').read_text()).group(1))")
           derived="$RUNNER_TEMP/FreeIDEDerivedData"
-          xcodebuild \
+          CXXFLAGS="-fexperimental-library" xcodebuild \
             -project examples/preview/platform/ios/FreeIDE.xcodeproj \
             -scheme FreeIDE \
             -configuration Release \
@@ -184,6 +186,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             ARCHS=arm64 \
             HUXERUI_HOME="$HUXERUI_HOME" \
+            "OTHER_CPLUSPLUSFLAGS=\$(inherited) -fexperimental-library" \
             build
           app="$derived/Build/Products/Release-iphoneos/FreeIDE.app"
           test -d "$app"

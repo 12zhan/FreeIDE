@@ -33,7 +33,7 @@ endif ()
 set(freeide_sdk_components)
 set(freeide_build_shared_sdk OFF)
 set(freeide_build_static_sdk ON)
-if (WIN32 AND NOT HUXERUI_LIBRARY_GRAPH_ONLY)
+if ((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     # HuxerUI's app and library helpers prefer the static target when both exist.
     # Select only shared so the app and plugins use the same HuxerUI instance.
     set(freeide_sdk_components COMPONENTS shared)
@@ -66,11 +66,11 @@ endif ()
 
 if (freeide_build_shared_sdk)
     if (NOT TARGET HuxerUI::huxerui OR TARGET HuxerUI::huxerui_static)
-        message(FATAL_ERROR "FreeIDE on Windows requires the shared HuxerUI SDK alone")
+        message(FATAL_ERROR "FreeIDE on ${CMAKE_SYSTEM_NAME} requires the shared HuxerUI SDK alone")
     endif ()
     get_target_property(freeide_sdk_type HuxerUI::huxerui TYPE)
     if (NOT freeide_sdk_type STREQUAL "SHARED_LIBRARY" OR NOT HuxerUI_VERSION)
-        message(FATAL_ERROR "FreeIDE on Windows requires a versioned shared HuxerUI SDK")
+        message(FATAL_ERROR "FreeIDE on ${CMAKE_SYSTEM_NAME} requires a versioned shared HuxerUI SDK")
     endif ()
 endif ()
 

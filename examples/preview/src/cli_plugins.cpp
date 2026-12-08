@@ -12,18 +12,14 @@
 #include <queue>
 #include <stdexcept>
 
-#include <freeide_contract_identity.h>
 #include <huxerui/app.h>
 
 #include "file_plugins.h"
 #include "fpk_archive.h"
-#include "plugin_registry.h"
 
-// These platform factories are exported by the pinned HuxerUI Windows SDK.
-// Reuse the GUI's native HTTPS transport and application-directory resolution.
+// The pinned HuxerUI Windows SDK exports the GUI's directory resolver.
 namespace huxerui::detail {
 AppDirectories CreateWin32AppDirectories();
-std::shared_ptr<HttpTransport> CreateWin32HttpTransport();
 }
 
 namespace folio {
@@ -58,7 +54,6 @@ class CliRuntime final : public Runtime {
 
  private:
   std::optional<AppDirectories> CreateAppDirectories() override { return detail::CreateWin32AppDirectories(); }
-  std::shared_ptr<detail::HttpTransport> CreateHttpTransport() override { return detail::CreateWin32HttpTransport(); }
   void OnRuntimeStopped() override { stopped_ = true; }
 
   std::mutex mutex_;
@@ -67,9 +62,14 @@ class CliRuntime final : public Runtime {
   bool stopped_ = false;
 };
 
-std::string LowerAscii(std::string value) {
-  for (auto& c : value) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-  return value;
+bool IsFpkPath(std::string_view value) {
+  constexpr std::string_view extension = ".fpk";
+  if (value.size() < extension.size() || value.starts_with('-') || value.find("://") != std::string_view::npos) {
+    return false;
+  }
+  return std::ranges::equal(value.substr(value.size() - extension.size()), extension, [](char actual, char expected) {
+    return actual == expected || ('A' <= actual && actual <= 'Z' && actual - 'A' + 'a' == expected);
+  });
 }
 
 fpk::Archive ReadLocalArchive(const std::filesystem::path& path) {
@@ -87,19 +87,9 @@ fpk::Archive ReadLocalArchive(const std::filesystem::path& path) {
   return fpk::Archive::Read(std::move(bytes));
 }
 
-enum class Command { List, Search, Install, Update };
+enum class Command { List, Install, Update };
 
 Task<void> RunCommand(Command command, std::string operand, std::ostream& out, bool chinese) {
-  if (command == Command::Search) {
-    const auto query = LowerAscii(std::move(operand));
-    for (const auto& entry : co_await FetchPluginRegistry()) {
-      if (LowerAscii(entry.id + " " + entry.author + " " + entry.description).find(query) != std::string::npos) {
-        out << entry.id << '\t' << entry.version << '\t' << entry.description << '\n';
-      }
-    }
-    co_return;
-  }
-
   const auto directories = UseApplication().Directories();
   auto manager = std::make_shared<hpk::PluginManager>(directories.data_directory.Child("plugins"), std::nullopt,
                                                        UseApplicationTaskScope());
@@ -114,49 +104,19 @@ Task<void> RunCommand(Command command, std::string operand, std::ostream& out, b
     co_return;
   }
 
-  const bool local = command == Command::Install && LowerAscii(operand).ends_with(".fpk");
-  std::optional<RegistryPlugin> expected;
-  std::optional<std::string> installed_digest;
-  if (!local) {
-    const auto existing = std::ranges::find_if(installed, [&](const auto& entry) { return entry.package.id == operand; });
-    if (command == Command::Install && existing != installed.end()) {
-      throw std::runtime_error("Plugin already installed. Use plugin update <id> --yes.");
-    }
-    if (command == Command::Update && existing == installed.end()) throw std::runtime_error("Plugin is not installed");
-    if (existing != installed.end() && existing->pending_upgrade) {
-      out << (chinese ? "打开 FreeIDE 以应用待处理的插件更新。\n" : "Launch FreeIDE to apply the pending plugin update.\n");
-      co_return;
-    }
-    const auto registry = co_await FetchPluginRegistry();
-    const auto result = std::ranges::find(registry, operand, &RegistryPlugin::id);
-    if (result == registry.end()) throw std::runtime_error("No compatible release for this plugin ID");
-    if (existing != installed.end()) {
-      if (!IsNewerPluginVersion(result->version, existing->package.version)) {
-        out << (chinese ? "没有兼容的更新版本。\n" : "No newer compatible release.\n");
-        co_return;
-      }
-      installed_digest = existing->package.digest;
-    }
-    expected = *result;
-  }
-
-  std::optional<fpk::Archive> archive;
-  if (local) archive.emplace(ReadLocalArchive(std::filesystem::u8path(operand)));
-  else archive.emplace(fpk::Archive::Read(co_await DownloadRegistryPlugin(*expected)));
+  const auto archive = ReadLocalArchive(std::filesystem::path(std::u8string(operand.begin(), operand.end())));
   const auto root_path = directories.temporary_directory.Path();
-  const auto staged = archive->Extract(std::filesystem::u8path(root_path));
+  const auto staged = archive.Extract(std::filesystem::path(std::u8string(root_path.begin(), root_path.end())));
   const File directory(staged.Path().u8string());
   const auto package = InspectFilePlugin(directory);
-  if (expected && (package.id != expected->id || package.version != expected->version)) {
-    throw std::runtime_error("Downloaded package identity does not match the registry");
-  }
-  if (local) {
-    const auto existing = std::ranges::find_if(installed, [&](const auto& entry) { return entry.package.id == package.id; });
-    if (existing != installed.end() && existing->package.digest != package.digest) {
-      if (existing->pending_upgrade) throw std::runtime_error("Launch FreeIDE to apply the pending update first");
-      if (existing->package.version == package.version) throw std::runtime_error("A different package uses the same plugin ID and version");
-      installed_digest = existing->package.digest;
-    }
+  const auto existing = std::ranges::find_if(installed, [&](const auto& entry) { return entry.package.id == package.id; });
+  std::optional<std::string> installed_digest;
+  if (command == Command::Update) {
+    if (existing == installed.end()) throw std::runtime_error("Plugin is not installed: " + package.id);
+    if (existing->pending_upgrade) throw std::runtime_error("Launch FreeIDE to apply the pending update first");
+    installed_digest = existing->package.digest;
+  } else if (existing != installed.end() && existing->package.digest != package.digest) {
+    throw std::runtime_error("Plugin already installed. Use " + std::string(kPluginUpdate) + ".");
   }
   const auto result = co_await CommitFilePlugin(std::move(manager), directory, package.digest, std::move(installed_digest));
   out << package.id << '\t' << package.version << '\n';
@@ -181,23 +141,19 @@ Task<void> RunPluginTask(CliRuntime& runtime, Command command, std::string opera
 int HandleCliPlugin(const std::vector<std::string_view>& args, std::ostream& out, std::ostream& err, bool chinese) {
   Command command;
   std::string operand;
+  if (args.size() == 2 && args[1] == "browse") {
+    out << "https://github.com/Free-IDE\n" << std::flush;
+    return out ? 0 : 1;
+  }
   if (args.size() == 2 && args[1] == "list") {
     command = Command::List;
-  } else if ((args.size() == 2 || args.size() == 3) && args[1] == "search") {
-    command = Command::Search;
-    if (args.size() == 3) operand = args[2];
   } else if (args.size() == 4 && (args[1] == "install" || args[1] == "update") && args[3] == "--yes" &&
-             !args[2].empty() && !args[2].starts_with('-')) {
+             IsFpkPath(args[2])) {
     command = args[1] == "install" ? Command::Install : Command::Update;
     operand = args[2];
-    if ((command == Command::Update || !LowerAscii(operand).ends_with(".fpk")) &&
-        !freeide::plugins::detail::IsIdentity(operand)) {
-      err << (chinese ? "插件 ID 无效。\n" : "Invalid plugin ID.\n");
-      return 2;
-    }
   } else {
-    err << "FreeIDE plugin list\nFreeIDE plugin search [query]\n"
-           "FreeIDE plugin install <file.fpk|id> --yes\nFreeIDE plugin update <id> --yes\n";
+    err << "FreeIDE " << kPluginList << '\n' << "FreeIDE " << kPluginBrowse << '\n'
+        << "FreeIDE " << kPluginInstall << '\n' << "FreeIDE " << kPluginUpdate << '\n';
     return 2;
   }
 

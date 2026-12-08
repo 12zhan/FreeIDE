@@ -81,7 +81,7 @@ FreeIDE convert notes.json -
 
 `convert` accepts RichEditor JSON (`.json`) and Markdown (`.md` or `.markdown`). You can name a file with one of those extensions or write the opposite format to stdout with `-`. Use `--lossy` to allow unsupported formatting to be dropped with diagnostics on stderr. Use `--` before a filename that starts with `-`. Conversion supports FreeIDE formulas and inline image references. Keep attachment files reachable from the converted document if it uses relative references.
 
-On Windows builds with PluginKit, `plugin list` shows installed plugins and `plugin search [query]` searches the registry. Use `plugin install <file.fpk|id> --yes` to install a local package or registry entry and `plugin update <id> --yes` to update an installed plugin. `--yes` explicitly authorizes the requested operation. Close the FreeIDE GUI before running `list`, `install`, or `update` so the CLI can open the same plugin profile. Launch the GUI again to apply a staged update.
+On Windows builds with PluginKit, `plugin list` shows installed plugins and `plugin browse` prints the [Free-IDE GitHub organization](https://github.com/Free-IDE). Download a Windows `.fpk` from a plugin repository's Releases page. Run `plugin install <file.fpk> --yes` to install it or `plugin update <file.fpk> --yes` to stage a different version of an installed plugin with the same ID. `--yes` explicitly authorizes installing or updating native code. Use packages from sources you trust. Close the FreeIDE GUI before running `list`, `install`, or `update` so the CLI can open the same plugin profile. Launch the GUI again to apply a staged update.
 
 The CLI returns `0` on success, `1` on operation failure, and `2` on invalid usage.
 

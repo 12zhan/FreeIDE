@@ -40,13 +40,6 @@ constexpr std::string_view kAppName =
 constexpr std::string_view kAppVersion = FREEIDE_APP_VERSION;
 constexpr std::string_view kConvertUsage = "convert [--lossy] [--] <input> <output|->";
 
-#if defined(_WIN32) && defined(FREEIDE_HAS_PLUGINKIT)
-constexpr std::string_view kPluginList = "plugin list";
-constexpr std::string_view kPluginSearch = "plugin search [query]";
-constexpr std::string_view kPluginInstall = "plugin install <file.fpk|id> --yes";
-constexpr std::string_view kPluginUpdate = "plugin update <id> --yes";
-#endif
-
 enum class CliLocale { En, Zh };
 
 std::string LowerAscii(std::string_view value) {
@@ -100,11 +93,11 @@ void PrintHelp(std::ostream& out, std::string_view program, CliLocale locale) {
              : "Use - for the opposite format on stdout. Conversion is strict by default.\n");
 #if defined(_WIN32) && defined(FREEIDE_HAS_PLUGINKIT)
   out << "  " << kPluginList << "\n      " << (zh ? "列出已安装的插件。\n" : "List installed plugins.\n")
-      << "  " << kPluginSearch << "\n      " << (zh ? "搜索插件注册表。\n" : "Search the plugin registry.\n")
+      << "  " << kPluginBrowse << "\n      " << (zh ? "输出 Free-IDE GitHub 组织的网址。\n" : "Print the Free-IDE GitHub organization URL.\n")
       << "  " << kPluginInstall << "\n      "
-      << (zh ? "安装本地 .fpk 或注册表中的插件。\n" : "Install a local .fpk or a plugin from the registry.\n")
+      << (zh ? "从本地 .fpk 文件安装插件。\n" : "Install a plugin from a local .fpk file.\n")
       << "  " << kPluginUpdate << "\n      "
-      << (zh ? "从注册表更新指定的已安装插件。\n" : "Update the specified installed plugin from the registry.\n");
+      << (zh ? "使用本地 .fpk 文件为已安装的插件准备更新。\n" : "Stage an update for an installed plugin from a local .fpk file.\n");
 #endif
 }
 
@@ -122,11 +115,12 @@ void PrintAgentGuide(std::ostream& out, std::string_view program, CliLocale loca
              : "  Conversion supports formulas and inline image references. Attachment files are left in place.\n");
 #if defined(_WIN32) && defined(FREEIDE_HAS_PLUGINKIT)
   out << "- `" << program << ' ' << kPluginList << "`\n"
-      << "- `" << program << ' ' << kPluginSearch << "`\n"
+      << "- `" << program << ' ' << kPluginBrowse << "` "
+      << (zh ? "输出 Free-IDE GitHub 组织的网址。\n" : "prints the Free-IDE GitHub organization URL.\n")
       << "- `" << program << ' ' << kPluginInstall << "`\n"
       << "- `" << program << ' ' << kPluginUpdate << "`\n"
-      << (zh ? "  插件安装和更新须显式传入 `--yes`。请仅安装可信任的原生插件。\n"
-             : "  Installation and updates require explicit `--yes`. Install native plugins only from sources you trust.\n");
+      << (zh ? "  插件安装和更新须使用本地 `.fpk` 文件并显式传入 `--yes`。请仅安装可信任的原生插件。\n"
+             : "  Installation and updates require a local `.fpk` file and explicit `--yes`. Install native plugins only from sources you trust.\n");
 #endif
   out << (zh ? "- 退出码 0 表示成功，1 表示操作失败，2 表示用法错误。\n"
              : "- Exit code 0 indicates success, 1 an operation failure, and 2 a usage error.\n");

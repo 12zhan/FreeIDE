@@ -23,9 +23,7 @@ struct SyntaxProfile {
   std::string_view syntax;
 };
 
-constexpr SyntaxProfile profiles[]{
 #include "richeditor_syntax_profiles.inc"
-};
 
 } // namespace
 

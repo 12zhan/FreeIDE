@@ -43,7 +43,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            pkg-config ninja-build libgtk-4-dev libepoxy-dev libsoup-3.0-dev \
+            clang-19 pkg-config ninja-build libgtk-4-dev libepoxy-dev libsoup-3.0-dev \
             libpango1.0-dev libfontconfig-dev binutils dpkg-dev rpm file \
             squashfs-tools desktop-file-utils libfuse2t64 curl ca-certificates
           archive=patchelf-0.19.0-x86_64.tar.gz
@@ -61,6 +61,14 @@ jobs:
           (cd "$RUNNER_TEMP" && echo 'ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool' | sha256sum -c -)
           install -m 0755 "$RUNNER_TEMP/appimagetool" "$RUNNER_TEMP/patchelf/bin/appimagetool"
           echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
+          printf '%s\n' 'CC=clang-19' 'CXX=clang++-19' >> "$GITHUB_ENV"
+
+      - name: Select HuxerUI SDK's Xcode version
+        if: runner.os == 'macOS'
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer
+          xcodebuild -version
+          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
       - uses: mcpp-community/setup-mcpp@v1.0.1
         with:
@@ -69,10 +77,9 @@ jobs:
           cache: 'false'
 
       - name: Install HuxerUI 0.5.5 SDK
-        run: |
-          set -euo pipefail
-          xlings install xim:huxerui@0.5.5 --yes --agent --use
-          huxerui --version
+        run: bash .github/scripts/setup_huxerui.sh "${DESKTOP_SLUG%%-*}"
+        env:
+          DESKTOP_SLUG: ${{ matrix.slug }}
 
       - name: Package desktop deliverables
         env:

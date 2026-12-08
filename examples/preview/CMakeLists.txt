@@ -61,6 +61,25 @@ huxerui_use_library(${PROJECT_NAME}
 
 set(FOLIO_CODEEDITOR_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/Lib-CodeEditor"
         CACHE PATH "Source checkout of Lib-CodeEditor")
+if (IOS AND NOT HUXERUI_LIBRARY_GRAPH_ONLY AND NOT TARGET SweetEditor3p::Simdutf)
+    # Xcode passes an SDK path such as iPhoneSimulator26.2.sdk. The pinned
+    # SweetEditor compares that path case-sensitively and would pick the device archive.
+    string(TOLOWER "${CMAKE_OSX_SYSROOT}" folio_ios_sdk)
+    set(folio_simdutf_arch "${CMAKE_OSX_ARCHITECTURES}")
+    if (folio_ios_sdk MATCHES "iphonesimulator")
+        set(folio_simdutf_arch "simulator-${folio_simdutf_arch}")
+    endif ()
+    set(folio_simdutf_dir "${FOLIO_CODEEDITOR_SOURCE_DIR}/3dparty/SweetEditor/3dparty/simdutf")
+    set(folio_simdutf_archive "${folio_simdutf_dir}/lib/ios/${folio_simdutf_arch}/release/libsimdutf.a")
+    if (NOT EXISTS "${folio_simdutf_archive}")
+        message(FATAL_ERROR "Missing simdutf archive for ${CMAKE_OSX_SYSROOT}: ${folio_simdutf_archive}")
+    endif ()
+    add_library(freeide_ios_simdutf STATIC IMPORTED GLOBAL)
+    set_target_properties(freeide_ios_simdutf PROPERTIES
+            IMPORTED_LOCATION "${folio_simdutf_archive}"
+            INTERFACE_INCLUDE_DIRECTORIES "${folio_simdutf_dir}/include;${folio_simdutf_dir}/include/simdutf")
+    add_library(SweetEditor3p::Simdutf ALIAS freeide_ios_simdutf)
+endif ()
 huxerui_use_library(${PROJECT_NAME}
         TARGET HuxerUI::CodeEditor
         PATH "${FOLIO_CODEEDITOR_SOURCE_DIR}"
@@ -84,6 +103,12 @@ if(NOT HUXERUI_LIBRARY_GRAPH_ONLY)
         pkg_check_modules(FOLIO_GIO REQUIRED IMPORTED_TARGET gio-2.0)
         pkg_check_modules(FOLIO_GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.14)
         target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::FOLIO_GIO PkgConfig::FOLIO_GTK4)
+    endif ()
+    if (IOS)
+        # HuxerUI's iOS core collects registered HuxerUI libraries. Xcode also
+        # needs the ordinary CMake archives used by those libraries.
+        file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/huxerui-ios/${PROJECT_NAME}/dependencies.rsp" CONTENT
+                "\"$<TARGET_FILE:SweetEditor::sweeteditor_static>\"\n\"$<TARGET_FILE:HuxerUI::Markdown>\"\n\"$<TARGET_FILE:SweetLine::sweetline_static>\"\n\"$<TARGET_FILE:onig>\"\n-liconv\n")
     endif ()
     include(math/renderer.cmake)
 endif()

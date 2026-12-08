@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freeide-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Require a tag matching examples/preview/CMakeLists.txt version
+        id: version
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          cmake_text = Path('examples/preview/CMakeLists.txt').read_text(encoding='utf-8')
+          ver_match = re.search(r'project\(\s*FreeIDE\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)\b', cmake_text)
+          if not ver_match:
+              raise SystemExit('Could not locate FreeIDE VERSION in examples/preview/CMakeLists.txt')
+          version = ver_match.group(1)
+
+          tag = os.environ['GITHUB_REF_NAME']
+          core = r'(0|[1-9][0-9]*)'
+          suffix = r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?'
+          tag_match = re.fullmatch(rf'v({core}\.{core}\.{core}){suffix}', tag)
+          if tag_match is None:
+              raise SystemExit('Release tags must be vX.Y.Z or vX.Y.Z-prerelease')
+          if tag_match.group(1) != version:
+              raise SystemExit(f'Tag base version {tag_match.group(1)} does not match FreeIDE VERSION {version}')
+          prerelease = tag_match.group(5)
+          if prerelease and any(part.isdigit() and len(part) > 1 and part.startswith('0')
+                                for part in prerelease.split('.')):
+              raise SystemExit('Numeric prerelease identifiers cannot have leading zeroes')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'version={version}', file=output)
+              print(f'prerelease={str(prerelease is not None).lower()}', file=output)
+          PY
+
+  desktop:
+    name: Build desktop release packages
+    needs: validate
+    uses: ./.github/workflows/desktop.yml
+
+  mobile:
+    name: Build mobile release packages
+    needs: validate
+    uses: ./.github/workflows/mobile.yml
+    with:
+      release: true
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+  publish:
+    name: Publish verified packages
+    needs: [validate, desktop, mobile]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: FreeIDE-*
+          path: dist
+          merge-multiple: true
+
+      - name: Require all platform packages and generate SHA256SUMS
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          version = os.environ['RELEASE_VERSION']
+          expected = {
+              f'FreeIDE-{version}-windows-x86_64-setup.exe',
+              f'FreeIDE-{version}-windows-x86_64.zip',
+              f'FreeIDE-{version}-linux-x86_64.tar.xz',
+              f'FreeIDE-{version}-linux-x86_64.AppImage',
+              f'FreeIDE-{version}-linux-amd64.deb',
+              f'FreeIDE-{version}-linux-x86_64.rpm',
+              f'FreeIDE-{version}-macos-arm64.dmg',
+              f'FreeIDE-{version}-macos-arm64.tar.xz',
+              f'FreeIDE-{version}-android-arm64.apk',
+              f'FreeIDE-{version}-ios-arm64-unsigned.ipa',
+          }
+          directory = Path('dist')
+          actual = {path.name for path in directory.iterdir()}
+          if actual != expected:
+              raise SystemExit(f'Unexpected release assets: missing={expected - actual}, extra={actual - expected}')
+          with (directory / 'SHA256SUMS').open('w', encoding='utf-8', newline='\n') as sums:
+              for name in sorted(expected):
+                  path = directory / name
+                  if not path.is_file() or path.stat().st_size == 0:
+                      raise SystemExit(f'Missing or empty package: {name}')
+                  with path.open('rb') as stream:
+                      digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                  print(f'{digest}  {name}', file=sums)
+          PY
+
+      - name: Upload to draft release and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          args=(--verify-tag --draft --title "FreeIDE $GITHUB_REF_NAME" --generate-notes)
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* "${args[@]}"
+          gh release edit "$GITHUB_REF_NAME" --draft=false

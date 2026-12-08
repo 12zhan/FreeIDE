@@ -1,0 +1,102 @@
+name: Desktop build and package
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.slug }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            slug: linux-x86_64
+          - os: windows-2022
+            slug: windows-x86_64
+          - os: macos-15
+            slug: macos-arm64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Linux desktop and packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            clang-19 pkg-config ninja-build libgtk-4-dev libepoxy-dev libsoup-3.0-dev \
+            libpango1.0-dev libfontconfig-dev binutils dpkg-dev rpm file \
+            squashfs-tools desktop-file-utils libfuse2t64 curl ca-certificates
+          archive=patchelf-0.19.0-x86_64.tar.gz
+          curl --fail --location --retry 3 \
+            "https://github.com/NixOS/patchelf/releases/download/0.19.0/$archive" \
+            -o "$RUNNER_TEMP/$archive"
+          (cd "$RUNNER_TEMP" && echo "a493df96abeecee55d539071e9bace94d32458a3baf54d9495da94f44c647d86  $archive" | sha256sum -c -)
+          mkdir -p "$RUNNER_TEMP/patchelf"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/patchelf"
+          "$RUNNER_TEMP/patchelf/bin/patchelf" --version
+          curl --fail --location --retry 3 \
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage" \
+            -o "$RUNNER_TEMP/appimagetool"
+          (cd "$RUNNER_TEMP" && echo 'ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool' | sha256sum -c -)
+          install -m 0755 "$RUNNER_TEMP/appimagetool" "$RUNNER_TEMP/patchelf/bin/appimagetool"
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
+          printf '%s\n' 'CC=clang-19' 'CXX=clang++-19' >> "$GITHUB_ENV"
+
+      - name: Select HuxerUI SDK's Xcode version
+        if: runner.os == 'macOS'
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer
+          xcodebuild -version
+          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+
+      - uses: mcpp-community/setup-mcpp@v1.0.1
+        with:
+          version: '2026.11.27.1'
+          xlings-version: '2026.12.5.1'
+          cache: 'false'
+
+      - name: Install HuxerUI 0.5.5 SDK
+        run: bash .github/scripts/setup_huxerui.sh "${DESKTOP_SLUG%%-*}"
+        env:
+          DESKTOP_SLUG: ${{ matrix.slug }}
+
+      - name: Package desktop deliverables
+        env:
+          DESKTOP_SLUG: ${{ matrix.slug }}
+        run: |
+          set -euo pipefail
+          if [[ "$DESKTOP_SLUG" == linux-* ]]; then
+            tools="$RUNNER_TEMP/patchelf/bin"
+            export PATH="$tools:$PATH"
+            # The CLI prepends its own CMake directory, which may contain an older patchelf.
+            export CMAKE_PROGRAM_PATH="$tools${CMAKE_PROGRAM_PATH:+:$CMAKE_PROGRAM_PATH}"
+            "$tools/patchelf" --version
+          fi
+          python3 .github/scripts/package_desktop.py "$DESKTOP_SLUG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FreeIDE-${{ matrix.slug }}
+          path: dist/FreeIDE-*
+          if-no-files-found: error
+          retention-days: 14

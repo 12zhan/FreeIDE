@@ -42,7 +42,11 @@ function(richeditor_add_sweetline)
     endif ()
 
     # Embed the selected profiles so highlighting works without filesystem access at runtime.
+    # Byte arrays avoid compiler string-literal length limits (MSVC C2026)
+    # and preserve the profile bytes independently of source encoding.
+    set(profile_data "")
     set(profiles "")
+    string(REPEAT "[0-9a-f][0-9a-f]" 16 byte_row)
     foreach (language IN ITEMS "c|C" "cpp|C++" "csharp|C#" "css|CSS" "go|Go" "html|HTML" "java|Java"
             "javascript|JavaScript" "json|JSON" "kotlin|Kotlin" "python|Python" "rust|Rust" "shell|Shell"
             "sql|SQL" "swift|Swift" "typescript|TypeScript" "yaml|YAML")
@@ -55,11 +59,15 @@ function(richeditor_add_sweetline)
         endif ()
         set(path "${richeditor_sweetline_SOURCE_DIR}/syntaxes/${profile}.json")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
-        file(READ "${path}" syntax)
-        string(APPEND profiles "{{\"${id}\", \"${label}\"}, R\"sl_profile(${syntax})sl_profile\"},\n")
+        file(READ "${path}" syntax HEX)
+        string(REGEX REPLACE "(${byte_row})" "\\1\n    " syntax "${syntax}")
+        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "'\\\\x\\1', " syntax "${syntax}")
+        string(APPEND profile_data "constexpr char syntax_${id}[]{\n    ${syntax}'\\0'\n};\n")
+        string(APPEND profiles
+                "    {{\"${id}\", \"${label}\"}, {syntax_${id}, sizeof(syntax_${id}) - 1}},\n")
     endforeach ()
     file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/sweetline-include/richeditor_syntax_profiles.inc"
-            CONTENT "@profiles@" @ONLY)
+            CONTENT "@profile_data@\nconstexpr SyntaxProfile profiles[]{\n@profiles@};\n" @ONLY)
 endfunction()
 
 richeditor_add_sweetline()

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="FreeIDE 下载、多平台安装包（Windows / Linux / macOS / Android / iOS）与签名的 Debian/Ubuntu APT 和 RPM 软件仓库。">
+  <meta name="color-scheme" content="light dark">
+  <title>下载与软件仓库 · FreeIDE</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <a class="skip-link" href="#content">跳到正文</a>
+    <a class="brand" href="./"><img src="icon.svg" width="40" height="40" alt="">FreeIDE</a>
+    <nav aria-label="主导航">
+      <a href="#downloads">下载</a>
+      <a href="#repositories">Linux 软件仓库</a>
+      <a href="https://github.com/@REPOSITORY@">源码</a>
+    </nav>
+  </header>
+  <main>
+    <h1 id="content" tabindex="-1">跨平台代码与富文本编辑器。</h1>
+    <p class="intro">基于 HuxerUI、Lib-CodeEditor 与 Lib-RichEditor 构建，支持代码工作区、SweetLine 语法高亮、Markdown / JSON 文档包与多平台原生体验。</p>
+
+    <section id="downloads">
+      <h2>下载</h2>
+      <p>@STATUS@</p>
+      @DOWNLOADS@
+      <p><a href="https://github.com/@REPOSITORY@/releases">全部版本与发行说明</a> · <a href="https://github.com/@REPOSITORY@/actions/workflows/ci.yml">查看 CI 结果</a></p>
+      <ul>
+        <li>Windows 提供 EXE 安装包（WiX Setup）与便携 ZIP 归档。</li>
+        <li>Linux 提供便携归档（tar.xz）、AppImage、Debian/Ubuntu（deb）与 Fedora/RPM（rpm）。</li>
+        <li>macOS 归档与 DMG 未使用 Developer ID 签名，也未经公证。</li>
+        <li>Android APK 可直接侧载安装；iOS IPA <strong>未签名</strong>，需自行签名后侧载。</li>
+      </ul>
+    </section>
+
+    <section id="repositories">
+      <h2>Linux 软件仓库</h2>
+      <p>仅收录公开的稳定 Release；预发布版本不会进入稳定仓库。当前架构为 amd64 / x86_64。安装前需要可用的 GTK 4 图形环境。</p>
+      @REPOSITORY_INSTALLATION@
+    </section>
+  </main>
+  <footer>
+    <p>FreeIDE contributors · <a href="LICENSE">MIT</a> · <a href="THIRD_PARTY_NOTICES">第三方许可说明</a> · <a href="https://github.com/@REPOSITORY@/blob/main/README.md">使用与构建说明</a></p>
+  </footer>
+</body>
+</html>

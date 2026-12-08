@@ -43,7 +43,8 @@ public:
   huxerui::State<PackageWork> package_work{PackageWork::Idle};
 
   huxerui::Task<void> Initialize();
-  huxerui::Task<void> Install(huxerui::File directory, std::string digest);
+  huxerui::Task<huxerui::pluginkit::UpgradeStatus> Install(huxerui::File directory, std::string digest,
+      std::optional<std::string> installed_digest);
   const std::vector<huxerui::pluginkit::PluginInfo>& Catalog() const;
   void Refresh();
   std::string_view Icon(std::string_view name) const;
@@ -67,7 +68,12 @@ private:
   std::optional<huxerui::pluginkit::ExtensionHandle<freeide::plugins::IconTheme>> icon_theme_;
 };
 
+void RegisterFilePluginContracts(huxerui::pluginkit::PluginManager& manager);
 void ValidateFilePlugin(const huxerui::pluginkit::PackageInfo& package);
+huxerui::pluginkit::PackageInfo InspectFilePlugin(const huxerui::File& directory);
+huxerui::Task<huxerui::pluginkit::UpgradeStatus> CommitFilePlugin(
+    std::shared_ptr<huxerui::pluginkit::PluginManager> manager, huxerui::File directory, std::string digest,
+    std::optional<std::string> installed_digest);
 
 } // namespace folio
 #endif

@@ -3,6 +3,12 @@ add_executable(richeditor_core_tests core.cpp ${folio_formula_source})
 target_link_libraries(richeditor_core_tests PRIVATE HuxerUI::RichEditor)
 add_test(NAME richeditor.core COMMAND richeditor_core_tests)
 
+add_executable(folio_cli_tests folio_cli.cpp ../examples/preview/src/cli.cpp ${folio_formula_source})
+target_compile_definitions(folio_cli_tests PRIVATE FREEIDE_APP_VERSION="${PROJECT_VERSION}")
+target_compile_options(folio_cli_tests PRIVATE $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>)
+target_link_libraries(folio_cli_tests PRIVATE HuxerUI::RichEditor)
+add_test(NAME folio.cli COMMAND folio_cli_tests)
+
 add_subdirectory(fpk)
 
 if (TARGET HuxerUI::testing)
@@ -31,7 +37,9 @@ if (TARGET HuxerUI::testing)
         list(APPEND folio_preview_sources ../examples/preview/src/browser_apple.mm)
     endif ()
     add_executable(folio_command_palette_tests folio_command_palette.cpp ${folio_preview_sources})
-    target_compile_definitions(folio_command_palette_tests PRIVATE FREEIDE_APP_NAME="${FREEIDE_APP_NAME}")
+    target_compile_definitions(folio_command_palette_tests PRIVATE
+        FREEIDE_APP_NAME="${FREEIDE_APP_NAME}" FREEIDE_APP_VERSION="${PROJECT_VERSION}")
+    target_compile_options(folio_command_palette_tests PRIVATE $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>)
     huxerui_enable_codegen(folio_command_palette_tests)
     huxerui_add_resources(folio_command_palette_tests ROOT ../examples/preview/resources NAMESPACE app)
     set(FOLIO_CODEEDITOR_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/Lib-CodeEditor"

@@ -66,6 +66,25 @@ FOLIO_FETCH_RICHEDITOR=ON FOLIO_FETCH_CODEEDITOR=ON \
 
 The Lib-CodeEditor fetch uses upstream commit `4e67fd0c33a927f49727f22b90b02862ddd7d3ab`, matching the repository's submodule. The Lib-RichEditor fetch temporarily uses the compatible sources in FreeIDE commit `0da85d53117bca2f12f43399e41225c0706a21af`. Upstream Lib-RichEditor at `3fab32d` lacks FreeIDE's custom syntax API and Windows SweetLine profile fix. Move both changes upstream before switching to a verified upstream Lib-RichEditor pin.
 
+## Desktop command line
+
+Invoke the FreeIDE executable from your terminal. On macOS, use the executable inside the app bundle (`FreeIDE.app/Contents/MacOS/FreeIDE`). On Windows, FreeIDE is a GUI executable. Use `Start-Process -Wait -NoNewWindow` in PowerShell or `start "" /wait` at an interactive `cmd.exe` prompt when you need to wait for completion.
+
+```sh
+FreeIDE help
+FreeIDE --lang zh help
+FreeIDE version
+FreeIDE agent
+FreeIDE convert notes.md notes.json
+FreeIDE convert notes.json -
+```
+
+`convert` accepts RichEditor JSON (`.json`) and Markdown (`.md` or `.markdown`). You can name a file with one of those extensions or write the opposite format to stdout with `-`. Use `--lossy` to allow unsupported formatting to be dropped with diagnostics on stderr. Use `--` before a filename that starts with `-`. Conversion supports FreeIDE formulas and inline image references. Keep attachment files reachable from the converted document if it uses relative references.
+
+On Windows builds with PluginKit, `plugin list` shows installed plugins and `plugin search [query]` searches the registry. Use `plugin install <file.fpk|id> --yes` to install a local package or registry entry and `plugin update <id> --yes` to update an installed plugin. `--yes` explicitly authorizes the requested operation. Close the FreeIDE GUI before running `list`, `install`, or `update` so the CLI can open the same plugin profile. Launch the GUI again to apply a staged update.
+
+The CLI returns `0` on success, `1` on operation failure, and `2` on invalid usage.
+
 ## Native plugins
 
 FreeIDE supports in-process file handlers, icon themes, and side panels on Windows and Android. Use CMake 3.24 or later. Build the `FreeIDE-plugin-sdk` target to publish the headers and ABI stamp for your platform. Android plugin builds also use the shared runtime published by that target and `ANDROID_STL=c++_shared`. See the [standalone `.note` example](plugins/note/README.md) for a Windows file handler.

@@ -81,6 +81,10 @@ std::size_t MatchLength(const FilePluginRule& rule, std::string_view name) {
 
 FilePlugins::FilePlugins(const huxerui::File& profile, huxerui::TaskScope tasks)
     : manager(profile, std::nullopt, std::move(tasks)) {
+  RegisterFilePluginContracts(manager);
+}
+
+void RegisterFilePluginContracts(hpk::PluginManager& manager) {
   manager.RegisterExtensionPoint(FileHandlers);
   manager.RegisterExtensionPoint(IconThemes);
   manager.RegisterExtensionPoint(freeide::plugins::SidePanels);
@@ -118,13 +122,32 @@ huxerui::Task<void> FilePlugins::Initialize() {
   ready = true;
 }
 
-huxerui::Task<void> FilePlugins::Install(huxerui::File directory, std::string digest) {
-  // This synchronous PluginKit operation only inspects and commits package data. Keep the manager
-  // alive and gate other manager operations while its catalog lock can be held by the worker.
-  co_await huxerui::RunWorker([](std::shared_ptr<FilePlugins> owner, huxerui::File path, std::string approved) {
-    owner->manager.InstallPackage(path, approved, {.mode = hpk::ExecutionMode::InProcess});
-  }, shared_from_this(), std::move(directory), std::move(digest));
+hpk::PackageInfo InspectFilePlugin(const huxerui::File& directory) {
+  auto package = hpk::PluginManager::InspectPackage(directory);
+  ValidateFilePlugin(package);
+  return package;
+}
+
+huxerui::Task<hpk::UpgradeStatus> CommitFilePlugin(std::shared_ptr<hpk::PluginManager> manager, huxerui::File directory,
+                                                std::string digest, std::optional<std::string> installed_digest) {
+  if (installed_digest) {
+    hpk::UpgradeApproval approval{.expected_digest = std::move(*installed_digest), .approved_digest = std::move(digest)};
+    co_return co_await manager->UpgradePackage(std::move(directory), std::move(approval));
+  }
+  co_await huxerui::RunWorker([](std::shared_ptr<hpk::PluginManager> owner, huxerui::File path, std::string approved) {
+    owner->InstallPackage(path, approved, {.mode = hpk::ExecutionMode::InProcess});
+  }, std::move(manager), std::move(directory), std::move(digest));
+  co_return hpk::UpgradeStatus::Applied;
+}
+
+huxerui::Task<hpk::UpgradeStatus> FilePlugins::Install(huxerui::File directory, std::string digest,
+                                                      std::optional<std::string> installed_digest) {
+  const auto owner = shared_from_this();
+  const auto result = co_await CommitFilePlugin(std::shared_ptr<hpk::PluginManager>(owner, &owner->manager),
+                                               std::move(directory), std::move(digest),
+                                               std::move(installed_digest));
   Refresh();
+  co_return result;
 }
 
 const std::vector<hpk::PluginInfo>& FilePlugins::Catalog() const {

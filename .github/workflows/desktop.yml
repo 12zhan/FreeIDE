@@ -94,6 +94,10 @@ jobs:
           fi
           python3 .github/scripts/package_desktop.py "$DESKTOP_SLUG"
 
+      - name: Test the packaged Windows plugin CLI
+        if: matrix.slug == 'windows-x86_64' && github.event_name == 'pull_request'
+        run: python3 .github/scripts/smoke_plugin_cli.py
+
       - uses: actions/upload-artifact@v4
         with:
           name: FreeIDE-${{ matrix.slug }}

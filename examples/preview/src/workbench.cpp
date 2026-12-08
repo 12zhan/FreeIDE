@@ -2615,23 +2615,12 @@ Task<void> InstallPluginArchive(std::shared_ptr<FilePlugins> plugins, std::share
     }, archive, temporary);
     const File path(staging.Path().u8string());
     PluginInstallLog(status, Phase::Validating, 1.0F, text(l10n::plugins_validating));
-    const auto info = co_await RunWorker([](File directory) {
-      auto package = huxerui::pluginkit::PluginManager::InspectPackage(directory);
-      ValidateFilePlugin(package);
-      return package;
-    }, path);
+    const auto info = co_await RunWorker(InspectFilePlugin, path);
     PluginInstallLog(status, Phase::Installing, 1.0F, text(l10n::plugins_installing));
-    if (installed_digest) {
-      const auto result = co_await plugins->manager.UpgradePackage(path, {
-          .expected_digest = std::move(*installed_digest), .approved_digest = info.digest});
-      const bool restart = result == huxerui::pluginkit::UpgradeStatus::RestartRequired;
-      plugins->Refresh();
-      PluginInstallLog(status, restart ? Phase::RestartRequired : Phase::Installed, 1.0F,
-                       text(restart ? l10n::plugins_restart_required : l10n::plugins_installed));
-    } else {
-      co_await plugins->Install(path, info.digest);
-      PluginInstallLog(status, Phase::Installed, 1.0F, text(l10n::plugins_installed));
-    }
+    const auto result = co_await plugins->Install(path, info.digest, std::move(installed_digest));
+    const bool restart = result == huxerui::pluginkit::UpgradeStatus::RestartRequired;
+    PluginInstallLog(status, restart ? Phase::RestartRequired : Phase::Installed, 1.0F,
+                     text(restart ? l10n::plugins_restart_required : l10n::plugins_installed));
   } catch (const std::exception& error) {
     PluginInstallLog(status, Phase::Failed, 0.0F, text(l10n::plugins_install_failed) + "\n" + error.what());
   }

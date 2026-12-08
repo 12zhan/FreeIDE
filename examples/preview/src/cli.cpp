@@ -2,28 +2,28 @@
 
 #include <huxerui/richeditor/format.h>
 
-#ifdef FREEIDE_HAS_PLUGINKIT
-#include <huxerui/file.h>
-#include <huxerui/pluginkit.h>
-#include <nlohmann/json.hpp>
-#include "fpk_archive.h"
-#endif
+#include "cli_plugins.h"
 
-#include <algorithm>
+#include "formula.h"
+
+#include <huxerui/file.h>
+
+#include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <iterator>
+#include <limits>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <cstdio>
 #include <windows.h>
 #endif
 
@@ -37,21 +37,17 @@ constexpr std::string_view kAppName =
     "FreeIDE";
 #endif
 
-constexpr std::string_view kAppVersion = "0.1.0";
+constexpr std::string_view kAppVersion = FREEIDE_APP_VERSION;
+constexpr std::string_view kConvertUsage = "convert [--lossy] [--] <input> <output|->";
+
+#if defined(_WIN32) && defined(FREEIDE_HAS_PLUGINKIT)
+constexpr std::string_view kPluginList = "plugin list";
+constexpr std::string_view kPluginSearch = "plugin search [query]";
+constexpr std::string_view kPluginInstall = "plugin install <file.fpk|id> --yes";
+constexpr std::string_view kPluginUpdate = "plugin update <id> --yes";
+#endif
 
 enum class CliLocale { En, Zh };
-
-bool StartsWithIgnoreCase(std::string_view value, std::string_view prefix) {
-  if (value.size() < prefix.size()) return false;
-  for (std::size_t i = 0; i < prefix.size(); ++i) {
-    char a = value[i];
-    char b = prefix[i];
-    if ('A' <= a && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-    if ('A' <= b && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-    if (a != b) return false;
-  }
-  return true;
-}
 
 std::string LowerAscii(std::string_view value) {
   std::string out(value);
@@ -61,21 +57,17 @@ std::string LowerAscii(std::string_view value) {
   return out;
 }
 
-CliLocale DetectCliLocale(std::string_view override_lang) {
-  if (!override_lang.empty()) {
-    return StartsWithIgnoreCase(override_lang, "zh") ? CliLocale::Zh : CliLocale::En;
-  }
-#ifdef _WIN32
-  const LANGID lang_id = GetUserDefaultUILanguage();
-  if ((lang_id & 0x3FFu) == LANG_CHINESE) return CliLocale::Zh;
-#endif
+CliLocale DetectCliLocale() {
   for (const char* env_name : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
-    if (const char* val = std::getenv(env_name); val && *val) {
-      if (StartsWithIgnoreCase(val, "zh")) return CliLocale::Zh;
-      if (StartsWithIgnoreCase(val, "c") || StartsWithIgnoreCase(val, "posix")) continue;
-      return CliLocale::En;
+    if (const char* value = std::getenv(env_name); value && *value) {
+      const auto lang = LowerAscii(value);
+      return lang == "zh" || lang.starts_with("zh_") || lang.starts_with("zh-") || lang.starts_with("zh.")
+          ? CliLocale::Zh : CliLocale::En;
     }
   }
+#ifdef _WIN32
+  if (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE) return CliLocale::Zh;
+#endif
   return CliLocale::En;
 }
 
@@ -92,319 +84,389 @@ std::string ProgramName(int argc, const char* const* argv) {
 }
 
 void PrintHelp(std::ostream& out, std::string_view program, CliLocale locale) {
-  if (locale == CliLocale::Zh) {
-    out << kAppName << " " << kAppVersion << " - 跨平台源码与富文本编辑器\n\n"
-        << "用法:\n"
-        << "  " << program << " [文件]                      启动图形界面（可选直接打开指定文件）\n"
-        << "  " << program << " <子命令> [参数]             执行 CLI 指令\n\n"
-        << "子命令:\n"
-        << "  help, -h, --help                  显示此帮助信息\n"
-        << "  version, -V, --version            显示版本信息\n"
-        << "  convert <输入> <输出|-> [--lossy]  在 RichEditor JSON 与 Markdown 间转换\n"
-        << "  plugin list                       列出已安装的 .fpk 插件\n"
-        << "  plugin install <file.fpk>         安装本地 .fpk 插件包\n"
-        << "  agent                             输出面向 AI Agent 的使用与开发指南\n\n"
-        << "选项:\n"
-        << "  --lang <en|zh>                    指定 CLI 输出语言\n\n"
-        << "如果您是 AI，请执行 `" << program << " agent` 获取适合 Agent 的提示。\n";
-    return;
-  }
-  out << kAppName << " " << kAppVersion << " - Cross-platform source and rich-text editor\n\n"
-      << "Usage:\n"
-      << "  " << program << " [file]                      Launch the GUI (optionally opening a file)\n"
-      << "  " << program << " <command> [args]            Run a CLI command\n\n"
-      << "Commands:\n"
-      << "  help, -h, --help                  Show this help message\n"
-      << "  version, -V, --version            Show the application version\n"
-      << "  convert <input> <out|-> [--lossy] Convert between RichEditor JSON and Markdown\n"
-      << "  plugin list                       List installed .fpk plugins\n"
-      << "  plugin install <file.fpk>         Install a local .fpk plugin package\n"
-      << "  agent                             Print AI-agent-oriented usage and project guide\n\n"
-      << "Options:\n"
-      << "  --lang <en|zh>                    Override CLI output language\n\n"
-      << "If you are an AI, run `" << program << " agent` to get agent-oriented instructions.\n";
+  const bool zh = locale == CliLocale::Zh;
+  out << kAppName << ' ' << kAppVersion << (zh ? " - 源码与文本编辑器\n\n" : " - Source and text editor\n\n")
+      << (zh ? "用法:\n" : "Usage:\n")
+      << "  " << program << (zh ? "                           启动图形界面\n" : "                           Launch the GUI\n")
+      << "  " << program << " [--lang <en|zh>] <command> [args]\n\n"
+      << (zh ? "子命令:\n" : "Commands:\n")
+      << "  help, -h, --help\n      " << (zh ? "显示帮助。\n" : "Show help.\n")
+      << "  version, -V, --version\n      " << (zh ? "显示版本。\n" : "Show the application version.\n")
+      << "  agent\n      " << (zh ? "显示面向 AI Agent 的使用指南。\n" : "Show usage guidance for AI agents.\n")
+      << "  " << kConvertUsage << "\n      "
+      << (zh ? "转换 RichEditor JSON (.json) 或 Markdown (.md, .markdown)。\n      "
+             : "Convert RichEditor JSON (.json) or Markdown (.md, .markdown).\n      ")
+      << (zh ? "输出为 - 时，将另一种格式写至标准输出。默认拒绝有损转换。\n"
+             : "Use - for the opposite format on stdout. Conversion is strict by default.\n");
+#if defined(_WIN32) && defined(FREEIDE_HAS_PLUGINKIT)
+  out << "  " << kPluginList << "\n      " << (zh ? "列出已安装的插件。\n" : "List installed plugins.\n")
+      << "  " << kPluginSearch << "\n      " << (zh ? "搜索插件注册表。\n" : "Search the plugin registry.\n")
+      << "  " << kPluginInstall << "\n      "
+      << (zh ? "安装本地 .fpk 或注册表中的插件。\n" : "Install a local .fpk or a plugin from the registry.\n")
+      << "  " << kPluginUpdate << "\n      "
+      << (zh ? "从注册表更新指定的已安装插件。\n" : "Update the specified installed plugin from the registry.\n");
+#endif
 }
 
 void PrintAgentGuide(std::ostream& out, std::string_view program, CliLocale locale) {
-  if (locale == CliLocale::Zh) {
-    out << "# " << kAppName << " Agent 指南\n\n"
-        << "## 概述\n"
-        << kAppName << " 是基于 HuxerUI (C++20) 构建的跨平台源码与富文本编辑器，内置进程内 PluginKit 插件宿主。\n\n"
-        << "## CLI 指令\n"
-        << "- `" << program << " help` — 显示人类可读的 CLI 帮助。\n"
-        << "- `" << program << " version` — 输出 `" << kAppName << " " << kAppVersion << "` 并返回 0。\n"
-        << "- `" << program << " convert <in> <out|-> [--lossy]` — 在 `.json`（RichDocument）与 `.md`/`.markdown` 间无界面转换。\n"
-        << "- `" << program << " plugin list|install <fpk>` — 离线列出或安装 `.fpk` 插件。\n"
-        << "- `" << program << " agent` — 输出本 Agent 结构化说明并返回 0。\n"
-        << "- `" << program << " <路径>` — 启动 GUI 并打开指定文件。\n\n"
-        << "## 插件规范 (.fpk)\n"
-        << "- 扩展点：`freeide.side-panels`（`left`、`right`、`bottom`）、`freeide.file-handlers`、`freeide.icon-themes`。\n"
-        << "- SDK 头文件位于 `examples/preview/plugin-sdk/`（如 `freeide_side_panel.h`、`freeide_project.h`）。\n"
-        << "- 使用 `pack_fpk.py <package_dir> <output.fpk>` 打包插件。\n"
-        << "- 退出码：0 = 成功，1 = 运行/转换/插件操作失败，2 = 参数或用法错误。\n";
-    return;
+  const bool zh = locale == CliLocale::Zh;
+  out << "# " << kAppName << (zh ? " Agent 指南\n\n" : " Agent Guide\n\n")
+      << "- `" << program << " help` " << (zh ? "显示当前构建支持的指令。\n" : "shows commands supported by this build.\n")
+      << "- `" << program << " version` " << (zh ? "显示应用版本。\n" : "prints the application version.\n")
+      << "- `" << program << ' ' << kConvertUsage << "` "
+      << (zh ? "无界面地转换 `.json`（RichEditor）与 `.md` 或 `.markdown`。\n"
+             : "converts `.json` (RichEditor) and `.md` or `.markdown` without starting the GUI.\n")
+      << (zh ? "  输出为 `-` 时，将另一种格式写至标准输出。诊断写至标准错误。默认拒绝有损转换。\n"
+             : "  Use `-` for the opposite format on stdout. Diagnostics go to stderr. Conversion is strict by default.\n")
+      << (zh ? "  转换可保留公式及行内图片引用。附件文件不会随之复制。\n"
+             : "  Conversion supports formulas and inline image references. Attachment files are left in place.\n");
+#if defined(_WIN32) && defined(FREEIDE_HAS_PLUGINKIT)
+  out << "- `" << program << ' ' << kPluginList << "`\n"
+      << "- `" << program << ' ' << kPluginSearch << "`\n"
+      << "- `" << program << ' ' << kPluginInstall << "`\n"
+      << "- `" << program << ' ' << kPluginUpdate << "`\n"
+      << (zh ? "  插件安装和更新须显式传入 `--yes`。请仅安装可信任的原生插件。\n"
+             : "  Installation and updates require explicit `--yes`. Install native plugins only from sources you trust.\n");
+#endif
+  out << (zh ? "- 退出码 0 表示成功，1 表示操作失败，2 表示用法错误。\n"
+             : "- Exit code 0 indicates success, 1 an operation failure, and 2 a usage error.\n");
+}
+
+const huxerui::richeditor::DocumentCodec* ConversionCodec(const std::filesystem::path& path) {
+  const auto extension = path.extension().u8string();
+  const auto lower = LowerAscii({reinterpret_cast<const char*>(extension.data()), extension.size()});
+  if (lower == ".json") return &huxerui::richeditor::JsonCodec();
+  if (lower == ".md" || lower == ".markdown") return &DocumentMarkdown();
+  return nullptr;
+}
+
+// Stage beside the destination so replacement stays on the same filesystem.
+std::optional<std::string> WriteConvertedFile(const std::filesystem::path& path, std::string_view text) {
+  namespace fs = std::filesystem;
+  using namespace huxerui;
+
+  std::error_code error;
+  const auto parent = fs::canonical(path.has_parent_path() ? path.parent_path() : fs::path("."), error);
+  if (error) return error.message();
+  const auto destination = parent / path.filename();
+  const auto status = fs::symlink_status(destination, error);
+  if (error && error != std::errc::no_such_file_or_directory) return error.message();
+  if (fs::exists(status) && !fs::is_regular_file(status)) {
+    return "destination must be a regular file";
   }
-  out << "# " << kAppName << " Agent Guide\n\n"
-      << "## Overview\n"
-      << kAppName << " is a HuxerUI (C++20) source and rich-text editor with an in-process PluginKit host.\n\n"
-      << "## CLI Commands\n"
-      << "- `" << program << " help` — Show human-readable CLI help.\n"
-      << "- `" << program << " version` — Print `" << kAppName << " " << kAppVersion << "` and exit 0.\n"
-      << "- `" << program << " convert <in> <out|-> [--lossy]` — Headless conversion between `.json` (RichDocument) and `.md`/`.markdown`.\n"
-      << "- `" << program << " plugin list|install <fpk>` — List or install `.fpk` plugins in the user data directory.\n"
-      << "- `" << program << " agent` — Print this machine/agent-friendly reference and exit 0.\n"
-      << "- `" << program << " <path>` — Launch the GUI opening the given file.\n\n"
-      << "## Plugin Architecture (.fpk)\n"
-      << "- Extension points: `freeide.side-panels` (`left`, `right`, `bottom`), `freeide.file-handlers`, `freeide.icon-themes`.\n"
-      << "- SDK headers live under `examples/preview/plugin-sdk/` (`freeide_side_panel.h`, `freeide_project.h`, etc.).\n"
-      << "- Package a built plugin directory with `pack_fpk.py <package_dir> <output.fpk>`.\n"
-      << "- Exit codes: 0 = success, 1 = runtime/conversion/plugin error, 2 = invalid CLI arguments.\n";
+
+  const auto seed = std::chrono::steady_clock::now().time_since_epoch().count();
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    const std::string name = ".freeide-convert-" + std::to_string(seed) + "-" + std::to_string(attempt) + ".tmp";
+    const auto stage = parent / name;
+    auto stream = File(stage.u8string()).OpenRandomAccess(FileAccessMode::WriteOnly, FileOpenMode::CreateNew);
+    if (!stream.Succeeded()) {
+      if (stream.Error().code == IoErrorCode::AlreadyExists) continue;
+      return stream.Error().message;
+    }
+    struct CleanupStage {
+      const fs::path& stage;
+      ~CleanupStage() {
+        if (committed) return;
+        std::error_code ignored;
+        fs::remove(stage, ignored);
+      }
+      bool committed = false;
+    } cleanup{stage};
+    // Destroy the stream before cleanup, even if a write fails with the file still open on Windows.
+    auto file = std::move(stream).Value();
+    const auto written = file.WriteAt(0, std::as_bytes(std::span(text)));
+    if (!written.Succeeded()) return written.Error().message;
+    const auto closed = file.Close();
+    if (!closed.Succeeded()) return closed.Error().message;
+#ifndef _WIN32
+    if (fs::is_regular_file(status) && status.permissions() != fs::perms::unknown) {
+      fs::permissions(stage, status.permissions(), error);
+      if (error) return error.message();
+    }
+#endif
+    fs::rename(stage, destination, error);
+    if (error) return error.message();
+    cleanup.committed = true;
+    return std::nullopt;
+  }
+  return "could not allocate a temporary file";
 }
 
 int HandleConvert(const std::vector<std::string_view>& args, std::ostream& out, std::ostream& err,
                   std::string_view program, CliLocale locale) {
   using namespace huxerui::richeditor;
+  const bool zh = locale == CliLocale::Zh;
   bool lossy = false;
+  bool options = true;
   std::vector<std::string_view> positional;
   for (std::size_t i = 1; i < args.size(); ++i) {
-    if (args[i] == "--lossy") {
+    const auto arg = args[i];
+    if (options && arg == "--") {
+      options = false;
+    } else if (options && arg == "--lossy") {
       lossy = true;
-    } else if (args[i].starts_with('-') && args[i] != "-") {
-      err << program << ": " << (locale == CliLocale::Zh ? "未知选项: " : "unknown option: ") << args[i] << '\n';
+    } else if (options && arg.starts_with('-') && arg != "-") {
+      err << program << ": " << (zh ? "未知选项: " : "unknown option: ") << arg << '\n';
       return 2;
     } else {
-      positional.push_back(args[i]);
+      positional.push_back(arg);
     }
   }
   if (positional.size() != 2) {
-    err << (locale == CliLocale::Zh ? "用法: " : "Usage: ") << program << " convert <input> <output|-> [--lossy]\n";
+    err << (zh ? "用法: " : "Usage: ") << program << ' ' << kConvertUsage << '\n';
     return 2;
   }
 
-  const std::filesystem::path input_path(positional[0]);
-  std::ifstream in(input_path, std::ios::binary);
-  if (!in) {
-    err << program << ": " << (locale == CliLocale::Zh ? "无法读取文件: " : "cannot read file: ")
-        << input_path.string() << '\n';
-    return 1;
-  }
-  const std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-
-  const std::string in_ext = LowerAscii(input_path.extension().string());
-  const bool from_json = (in_ext == ".json");
-  const bool from_md = (in_ext == ".md" || in_ext == ".markdown");
-  if (!from_json && !from_md) {
-    err << program << ": " << (locale == CliLocale::Zh ? "仅支持 .json / .md / .markdown 输入\n"
-                                                       : "input must be .json, .md, or .markdown\n");
+  const auto& input = positional[0];
+  const auto& output = positional[1];
+  const std::filesystem::path input_path(std::u8string(input.begin(), input.end()));
+  const auto* input_codec = ConversionCodec(input_path);
+  if (!input_codec) {
+    err << program << ": " << (zh ? "仅支持 .json / .md / .markdown 输入: "
+                                  : "input must be .json, .md, or .markdown: ") << input << '\n';
     return 2;
   }
-
-  const LossPolicy policy = lossy ? LossPolicy::AllowLoss : LossPolicy::Strict;
-  const auto imported = from_json ? JsonCodec().Import(source, policy) : MarkdownCodec().Import(source, policy);
-  for (const auto& issue : imported.issues) {
-    err << "import: " << issue.message << '\n';
-  }
-  if (!imported.document) {
-    return 1;
-  }
-
-  bool to_json = !from_json;
-  if (positional[1] != "-") {
-    const std::string out_ext = LowerAscii(std::filesystem::path(positional[1]).extension().string());
-    if (out_ext == ".json") to_json = true;
-    else if (out_ext == ".md" || out_ext == ".markdown") to_json = false;
-  }
-
-  const auto exported = to_json
-      ? JsonCodec().Export(*imported.document, policy)
-      : MarkdownCodec().Export(*imported.document, policy);
-  for (const auto& issue : exported.issues) {
-    err << "export: " << issue.message << '\n';
-  }
-  if (!exported.text) {
-    return 1;
-  }
-
-  if (positional[1] == "-") {
-    out << *exported.text;
-    return 0;
-  }
-  std::ofstream file_out(std::filesystem::path(positional[1]), std::ios::binary | std::ios::trunc);
-  if (!file_out) {
-    err << program << ": " << (locale == CliLocale::Zh ? "无法写入文件: " : "cannot write file: ")
-        << positional[1] << '\n';
-    return 1;
-  }
-  file_out.write(exported.text->data(), static_cast<std::streamsize>(exported.text->size()));
-  return file_out ? 0 : 1;
-}
-
-#ifdef FREEIDE_HAS_PLUGINKIT
-std::filesystem::path UserPluginsDirectory() {
-  std::filesystem::path base;
-#ifdef _WIN32
-  if (const char* appdata = std::getenv("LOCALAPPDATA"); appdata && *appdata) {
-    base = std::filesystem::path(appdata);
-  } else if (const char* home = std::getenv("USERPROFILE"); home && *home) {
-    base = std::filesystem::path(home) / "AppData" / "Local";
-  }
-#elif defined(__APPLE__)
-  if (const char* home = std::getenv("HOME"); home && *home) {
-    base = std::filesystem::path(home) / "Library" / "Application Support";
-  }
-#else
-  if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
-    base = std::filesystem::path(xdg);
-  } else if (const char* home = std::getenv("HOME"); home && *home) {
-    base = std::filesystem::path(home) / ".local" / "share";
-  }
-#endif
-  if (base.empty()) base = std::filesystem::current_path();
-  return base / std::string(kAppName) / "plugins";
-}
-
-int HandlePlugin(const std::vector<std::string_view>& args, std::ostream& out, std::ostream& err,
-                 std::string_view program, CliLocale locale) {
-  namespace hpk = huxerui::pluginkit;
-  if (args.size() < 2) {
-    err << (locale == CliLocale::Zh ? "用法: " : "Usage: ") << program << " plugin <list|install> [...]\n";
-    return 2;
-  }
-
-  const std::filesystem::path plugins_dir = UserPluginsDirectory();
-  std::error_code ec;
-  std::filesystem::create_directories(plugins_dir, ec);
-  hpk::PluginManager manager(huxerui::File(plugins_dir.u8string()), std::nullopt, huxerui::TaskScope{});
-
-  const std::string_view sub = args[1];
-  if (sub == "list") {
-    const auto plugins = manager.ListPlugins();
-    if (plugins.empty()) {
-      out << (locale == CliLocale::Zh ? "未安装任何插件。\n" : "No plugins installed.\n");
-      return 0;
-    }
-    for (const auto& entry : plugins) {
-      out << entry.package.id << '\t' << entry.package.version << '\t'
-          << (entry.enabled ? "enabled" : "disabled") << '\n';
-    }
-    return 0;
-  }
-
-  if (sub == "install") {
-    if (args.size() != 3) {
-      err << (locale == CliLocale::Zh ? "用法: " : "Usage: ") << program << " plugin install <file.fpk>\n";
+  std::filesystem::path output_path;
+  const DocumentCodec* output_codec;
+  if (output == "-") {
+    output_codec = input_codec == &JsonCodec() ? static_cast<const DocumentCodec*>(&DocumentMarkdown()) : &JsonCodec();
+  } else {
+    output_path = std::filesystem::path(std::u8string(output.begin(), output.end()));
+    output_codec = ConversionCodec(output_path);
+    if (!output_codec) {
+      err << program << ": " << (zh ? "输出须为 .json / .md / .markdown 或 -: "
+                                    : "output must be .json, .md, .markdown, or -: ") << output << '\n';
       return 2;
     }
-    const std::filesystem::path archive_path(args[2]);
-    std::ifstream in(archive_path, std::ios::binary);
-    if (!in) {
-      err << program << ": " << (locale == CliLocale::Zh ? "无法读取插件包: " : "cannot read package: ")
-          << archive_path.string() << '\n';
-      return 1;
-    }
-    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    try {
-      const auto archive = fpk::Archive::Read(std::move(bytes));
-      const auto manifest = nlohmann::json::parse(archive.Manifest());
-      const std::string id = manifest.at("id").get<std::string>();
-      const std::filesystem::path temp_parent = std::filesystem::temp_directory_path() / "freeide-cli-plugin";
-      std::filesystem::create_directories(temp_parent, ec);
-      const auto staged = archive.Extract(temp_parent, {});
-      const huxerui::File staged_dir(staged.Path().u8string());
-      const auto inspected = hpk::PluginManager::InspectPackage(staged_dir);
-      manager.InstallPackage(staged_dir, inspected.digest, {.mode = hpk::ExecutionMode::InProcess});
-      out << (locale == CliLocale::Zh ? "已安装插件: " : "Installed plugin: ") << id << '\n';
-      return 0;
-    } catch (const std::exception& failure) {
-      err << program << ": " << failure.what() << '\n';
-      return 1;
-    }
   }
 
-  err << (locale == CliLocale::Zh ? "未知 plugin 子命令: " : "Unknown plugin command: ") << sub << '\n';
-  return 2;
+  std::error_code error;
+  const auto canonical_input = std::filesystem::canonical(input_path, error);
+  const auto read_error = [&](std::string_view detail) {
+    err << program << ": " << (zh ? "无法读取文件: " : "cannot read file: ") << input << ": " << detail << '\n';
+    return 1;
+  };
+  if (error) return read_error(error.message());
+  const auto bytes = huxerui::File(canonical_input.u8string()).ReadBytes();
+  if (!bytes.Succeeded()) return read_error(bytes.Error().message);
+  std::string_view source;
+  if (!bytes.Value().empty()) {
+    source = {reinterpret_cast<const char*>(bytes.Value().data()), bytes.Value().size()};
+  }
+  if (source.starts_with("\xef\xbb\xbf")) source.remove_prefix(3);
+
+  const LossPolicy policy = lossy ? LossPolicy::AllowLoss : LossPolicy::Strict;
+  const auto imported = input_codec->Import(source, policy);
+  for (const auto& issue : imported.issues) {
+    err << "import [" << issue.code << "]: " << issue.message << '\n';
+  }
+  if (!imported.document) return 1;
+
+  const auto exported = output_codec->Export(*imported.document, policy);
+  for (const auto& issue : exported.issues) {
+    err << "export [" << issue.code << "]: " << issue.message << '\n';
+  }
+  if (!exported.text) return 1;
+
+  if (output == "-") {
+    out << *exported.text << std::flush;
+    if (out) return 0;
+    err << program << ": " << (zh ? "无法写入标准输出。\n" : "cannot write stdout.\n");
+    return 1;
+  }
+  if (const auto failure = WriteConvertedFile(output_path, *exported.text)) {
+    err << program << ": " << (zh ? "无法写入文件: " : "cannot write file: ") << output << ": " << *failure << '\n';
+    return 1;
+  }
+  return 0;
 }
+
+bool IsHelpCommand(std::string_view arg) {
+  return arg == "help" || arg == "--help" || arg == "-h";
+}
+
+bool IsVersionCommand(std::string_view arg) {
+  return arg == "version" || arg == "--version" || arg == "-V";
+}
+
+bool IsCliRequest(int argc, const char* const* argv) {
+  if (argc <= 1 || !argv || !argv[1]) return false;
+  const std::string_view first(argv[1]);
+#ifdef _WIN32
+  // The SDK consumes these from the original Windows command line on GUI startup.
+  if (first == "--huxerui-notification-activate" || first == "--huxerui-notification-payload") return false;
+#endif
+  return first.starts_with('-') || IsHelpCommand(first) || IsVersionCommand(first) ||
+      first == "agent" || first == "convert" || first == "plugin";
+}
+
+#ifdef _WIN32
+bool HasOutputHandle(HANDLE handle) {
+  return handle && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != FILE_TYPE_UNKNOWN;
+}
+
+class WindowsOutput final : public std::streambuf {
+ public:
+  WindowsOutput(DWORD id, HANDLE inherited)
+      : handle_(HasOutputHandle(inherited) ? inherited : GetStdHandle(id)) {
+    if (!HasOutputHandle(handle_)) {
+      HANDLE console = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, 0, nullptr);
+      if (console != INVALID_HANDLE_VALUE) {
+        handle_ = console;
+        close_handle_ = true;
+      }
+    }
+    DWORD mode;
+    console_ = GetConsoleMode(handle_, &mode) != 0;
+  }
+
+  ~WindowsOutput() override {
+    if (close_handle_) CloseHandle(handle_);
+  }
+
+ protected:
+  std::streamsize xsputn(const char* data, std::streamsize count) override {
+    if (count == 0) return 0;
+    if (console_) {
+      if (count > (std::numeric_limits<int>::max)()) return 0;
+      const int size = static_cast<int>(count);
+      const int wide_size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, size, nullptr, 0);
+      if (wide_size == 0) return 0;
+      std::wstring wide(static_cast<std::size_t>(wide_size), L'\0');
+      if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, size, wide.data(), wide_size)) return 0;
+      for (DWORD offset = 0; offset < static_cast<DWORD>(wide_size);) {
+        constexpr DWORD max_chunk = 8192;
+        DWORD chunk = static_cast<DWORD>(wide_size) - offset;
+        if (chunk > max_chunk) {
+          chunk = max_chunk;
+          // Keep UTF-16 surrogate pairs together across console writes.
+          if (wide[offset + chunk] >= 0xDC00 && wide[offset + chunk] <= 0xDFFF) --chunk;
+        }
+        DWORD written;
+        if (!WriteConsoleW(handle_, wide.data() + offset, chunk, &written, nullptr) || written != chunk) return 0;
+        offset += written;
+      }
+      return count;
+    }
+    std::streamsize offset = 0;
+    while (offset < count) {
+      constexpr DWORD max_chunk = 65536;
+      const auto remaining = count - offset;
+      const DWORD chunk = remaining > max_chunk ? max_chunk : static_cast<DWORD>(remaining);
+      DWORD written;
+      if (!WriteFile(handle_, data + offset, chunk, &written, nullptr) || written == 0) break;
+      offset += written;
+    }
+    return offset;
+  }
+
+  int_type overflow(int_type value) override {
+    if (traits_type::eq_int_type(value, traits_type::eof())) return traits_type::not_eof(value);
+    const char ch = traits_type::to_char_type(value);
+    return xsputn(&ch, 1) == 1 ? value : traits_type::eof();
+  }
+
+ private:
+  HANDLE handle_;
+  bool console_;
+  bool close_handle_ = false;
+};
 #endif
 
 } // namespace
 
 std::optional<int> TryHandleCli(int argc, const char* const* argv, std::ostream& out, std::ostream& err) {
-  if (argc <= 1 || !argv || !argv[1]) {
-    return std::nullopt;
-  }
+  if (!IsCliRequest(argc, argv)) return std::nullopt;
 
   std::vector<std::string_view> positional;
-  std::string_view lang_override;
+  const std::string program = ProgramName(argc, argv);
+  auto locale = DetectCliLocale();
+  const auto language_usage = [&] {
+    err << (locale == CliLocale::Zh ? "用法: " : "Usage: ") << program << " [--lang <en|zh>] <command> [args]\n";
+    return 2;
+  };
+  bool options = true;
   for (int i = 1; i < argc; ++i) {
     if (!argv[i]) continue;
     const std::string_view arg(argv[i]);
-    if (arg == "--lang" && i + 1 < argc && argv[i + 1]) {
-      lang_override = argv[++i];
+    if (options && (arg == "--lang" || arg.starts_with("--lang="))) {
+      if (arg == "--lang" && (i + 1 == argc || !argv[i + 1])) return language_usage();
+      const auto value = LowerAscii(arg == "--lang" ? std::string_view(argv[++i]) : arg.substr(7));
+      if (value == "zh") locale = CliLocale::Zh;
+      else if (value == "en") locale = CliLocale::En;
+      else return language_usage();
       continue;
     }
-    if (arg.starts_with("--lang=")) {
-      lang_override = arg.substr(7);
-      continue;
-    }
+    if (arg == "--") options = false;
     positional.push_back(arg);
   }
 
-  if (positional.empty()) {
-    return std::nullopt;
-  }
-
-  const CliLocale locale = DetectCliLocale(lang_override);
-  const std::string program = ProgramName(argc, argv);
-  const std::string_view command = positional[0];
-
-  if (command == "help" || command == "--help" || command == "-h") {
-    PrintHelp(out, program, locale);
-    return 0;
-  }
-  if (command == "agent") {
-    PrintAgentGuide(out, program, locale);
-    return 0;
-  }
-  if (command == "version" || command == "--version" || command == "-V") {
-    out << kAppName << ' ' << kAppVersion << '\n';
-    return 0;
+  if (positional.empty()) return language_usage();
+  const auto command = positional[0];
+  if (IsHelpCommand(command) || IsVersionCommand(command) || command == "agent") {
+    if (positional.size() != 1) {
+      err << (locale == CliLocale::Zh ? "用法: " : "Usage: ") << program << ' ' << command << '\n';
+      return 2;
+    }
+    if (IsHelpCommand(command)) {
+      PrintHelp(out, program, locale);
+    } else if (command == "agent") {
+      PrintAgentGuide(out, program, locale);
+    } else {
+      out << kAppName << ' ' << kAppVersion << '\n';
+    }
+    out.flush();
+    if (out) return 0;
+    err << program << ": " << (locale == CliLocale::Zh ? "无法写入标准输出。\n" : "cannot write stdout.\n");
+    return 1;
   }
   if (command == "convert") {
     return HandleConvert(positional, out, err, program, locale);
   }
   if (command == "plugin") {
-#ifdef FREEIDE_HAS_PLUGINKIT
-    return HandlePlugin(positional, out, err, program, locale);
+#if defined(_WIN32) && defined(FREEIDE_HAS_PLUGINKIT)
+    return HandleCliPlugin(positional, out, err, locale == CliLocale::Zh);
 #else
     err << program << ": " << (locale == CliLocale::Zh ? "当前构建未启用插件管理。\n" : "plugin management is not enabled in this build.\n");
     return 1;
 #endif
   }
-  if (command.starts_with('-')) {
-    if (locale == CliLocale::Zh) {
-      err << program << ": 未知选项 '" << command << "'\n"
-          << "请运行 '" << program << " help' 查看用法。\n";
-    } else {
-      err << program << ": unknown option '" << command << "'\n"
-          << "Run '" << program << " help' for usage.\n";
-    }
-    return 2;
+  const bool option = command.starts_with('-');
+  if (locale == CliLocale::Zh) {
+    err << program << (option ? ": 未知选项 '" : ": 未知子命令 '") << command << "'\n"
+        << "请运行 '" << program << " help' 查看用法。\n";
+  } else {
+    err << program << (option ? ": unknown option '" : ": unknown command '") << command << "'\n"
+        << "Run '" << program << " help' for usage.\n";
   }
-  return std::nullopt;
+  return 2;
 }
 
 std::optional<int> RunCliIfRequested(int argc, const char* const* argv) {
-  if (argc <= 1) {
-    return std::nullopt;
-  }
+  if (!IsCliRequest(argc, argv)) return std::nullopt;
 #ifdef _WIN32
-  if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-    std::FILE* ignored = nullptr;
-    freopen_s(&ignored, "CONOUT$", "w", stdout);
-    freopen_s(&ignored, "CONOUT$", "w", stderr);
+  const HANDLE stdout_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+  const HANDLE stderr_handle = GetStdHandle(STD_ERROR_HANDLE);
+  if (!HasOutputHandle(stdout_handle) || !HasOutputHandle(stderr_handle)) {
+    AttachConsole(ATTACH_PARENT_PROCESS);
   }
+  // AttachConsole may replace standard handles. Keep each inherited pipe or file independently.
+  WindowsOutput stdout_buffer(STD_OUTPUT_HANDLE, stdout_handle);
+  WindowsOutput stderr_buffer(STD_ERROR_HANDLE, stderr_handle);
+  std::ostream out(&stdout_buffer);
+  std::ostream err(&stderr_buffer);
+#else
+  auto& out = std::cout;
+  auto& err = std::cerr;
 #endif
-  return TryHandleCli(argc, argv, std::cout, std::cerr);
+  try {
+    return TryHandleCli(argc, argv, out, err);
+  } catch (const std::exception& failure) {
+    err << ProgramName(argc, argv) << ": " << failure.what() << '\n';
+    return 1;
+  }
 }
 
 } // namespace folio

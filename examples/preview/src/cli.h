@@ -5,7 +5,7 @@
 
 namespace folio {
 
-/// Handles FreeIDE CLI commands before GUI startup.
+/// Handles FreeIDE CLI commands before GUI startup. Arguments are UTF-8.
 /// Returns an exit code when the CLI handled the invocation, or std::nullopt to launch the GUI.
 std::optional<int> TryHandleCli(int argc, const char* const* argv, std::ostream& out, std::ostream& err);
 

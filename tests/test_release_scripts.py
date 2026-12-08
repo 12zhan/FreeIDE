@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / ".github" / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -45,6 +46,30 @@ class ReleaseScriptsTest(unittest.TestCase):
         selected = build_pages.stable_releases(releases)
         self.assertEqual([r["tag_name"] for r in selected], ["v0.3.0", "v0.1.0"])
 
+    def test_decode_multiple_release_pages(self):
+        self.assertEqual(build_pages.decode_release_pages('[{"tag_name":"v0.2.0"}]\n[{"tag_name":"v0.1.0"}]'),
+                         [{"tag_name": "v0.2.0"}, {"tag_name": "v0.1.0"}])
+
+    def test_repositories_reject_package_identity_mismatch(self):
+        deb = Path("FreeIDE-0.1.0-linux-amd64.deb")
+        with patch.object(build_repositories, "text", return_value="Package: other\nArchitecture: amd64\nVersion: 0.1.0-1\n"):
+            with self.assertRaisesRegex(RuntimeError, "Unexpected deb name"):
+                build_repositories.validate_deb(deb, "0.1.0")
+        rpm = Path("FreeIDE-0.1.0-linux-x86_64.rpm")
+        with patch.object(build_repositories, "text", return_value="freeide\tx86_64\t0.2.0\t1"):
+            with self.assertRaisesRegex(RuntimeError, "Unexpected rpm name"):
+                build_repositories.validate_rpm(rpm, "0.1.0")
+
+    def test_render_site_with_signed_repositories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fingerprint = "A" * 40
+            build_pages.render_site("12zhan/FreeIDE", "https://12zhan.github.io/FreeIDE", [], out, fingerprint)
+            html_text = (out / "index.html").read_text(encoding="utf-8")
+            self.assertIn(fingerprint, html_text)
+            self.assertIn("https://12zhan.github.io/FreeIDE/apt/freeide.asc", html_text)
+            self.assertIn("https://12zhan.github.io/FreeIDE/rpm/freeide.repo", html_text)
+
     def test_render_site_empty_releases(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
@@ -57,7 +82,8 @@ class ReleaseScriptsTest(unittest.TestCase):
             )
             html_text = (out / "index.html").read_text(encoding="utf-8")
             self.assertIn("FreeIDE", html_text)
-            self.assertIn("https://12zhan.github.io/FreeIDE/apt/freeide.asc", html_text)
+            self.assertNotIn("apt/freeide.asc", html_text)
+            self.assertNotIn("rpm/freeide.repo", html_text)
             self.assertTrue((out / "style.css").is_file())
             self.assertTrue((out / "icon.svg").is_file())
             self.assertTrue((out / "LICENSE").is_file())

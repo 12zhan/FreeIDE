@@ -130,16 +130,33 @@ def render_site(repository, base_url, releases, output, fingerprint):
         status = "暂无公开的稳定 Release；请前往 Releases 页面查看预发布版本或 CI 构建产物。"
         downloads_html = ""
 
-    fpr_display = fingerprint if fingerprint else "（尚未配置仓库 GPG 签名密钥）"
+    installation = '<p>签名软件源暂未提供，可在下载区获取 Linux 安装包。</p>'
+    if fingerprint:
+        installation = (source / "website" / "repository-installation.html").read_text(encoding="utf-8")
+        installation = (installation.replace("@BASE_URL@", html.escape(base_url.rstrip("/"), quote=True))
+                        .replace("@FINGERPRINT@", html.escape(fingerprint)))
     rendered = (
         template
         .replace("@REPOSITORY@", html.escape(repository, quote=True))
-        .replace("@BASE_URL@", html.escape(base_url.rstrip("/"), quote=True))
         .replace("@STATUS@", html.escape(status))
         .replace("@DOWNLOADS@", downloads_html)
-        .replace("@FINGERPRINT@", html.escape(fpr_display))
+        .replace("@REPOSITORY_INSTALLATION@", installation.rstrip())
     )
     (output / "index.html").write_text(rendered, encoding="utf-8")
+
+
+def decode_release_pages(raw):
+    # gh api --paginate emits one JSON array per page.
+    decoder = json.JSONDecoder()
+    releases = []
+    raw = raw.lstrip()
+    while raw:
+        page, end = decoder.raw_decode(raw)
+        if not isinstance(page, list):
+            raise ValueError("Expected a GitHub Releases page")
+        releases.extend(page)
+        raw = raw[end:].lstrip()
+    return releases
 
 
 def main():
@@ -152,6 +169,8 @@ def main():
 
     output = args.output.resolve()
     downloads = args.downloads.resolve()
+    if output == downloads or output.is_relative_to(downloads) or downloads.is_relative_to(output):
+        parser.error("--output and --downloads must be separate directories")
     if output.exists():
         shutil.rmtree(output)
     output.mkdir(parents=True)
@@ -163,13 +182,12 @@ def main():
         ["gh", "api", f"repos/{args.repository}/releases", "--paginate"],
         text=True,
     )
-    releases_json = json.loads(raw_releases)
+    releases_json = decode_release_pages(raw_releases)
     selected = collect_releases(args.repository, releases_json, downloads)
 
     fingerprint = os.environ.get("REPOSITORY_GPG_FINGERPRINT", "").strip().upper()
-    render_site(args.repository, args.base_url, selected, output, fingerprint)
-
-    if fingerprint:
+    has_native_packages = any(downloads.glob("*/*.deb"))
+    if fingerprint and has_native_packages:
         repo_script = Path(__file__).resolve().parent / "build_repositories.py"
         subprocess.run(
             [
@@ -182,7 +200,8 @@ def main():
             check=True,
         )
     else:
-        print("::notice::REPOSITORY_GPG_FINGERPRINT is not set; skipping signed APT/RPM repository generation.")
+        print("::notice::Signed repositories require a signing key and stable Linux packages.")
+    render_site(args.repository, args.base_url, selected, output, fingerprint if has_native_packages else "")
 
 
 if __name__ == "__main__":

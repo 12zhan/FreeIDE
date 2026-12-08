@@ -37,11 +37,11 @@ huxerui run android --config debug --abi arm64-v8a --java-home "$(/usr/libexec/j
 
 ## Native plugins
 
-FreeIDE supports in-process file handlers, icon themes, and side panels on Windows and Android. Use CMake 3.24 or later. Build the `FreeIDE-plugin-sdk` target to publish the headers and ABI stamp for your platform. Android plugin builds also use the shared runtime published by that target and `ANDROID_STL=c++_shared`. See the [standalone `.note` example](plugins/note/README.md) for a Windows file handler.
+FreeIDE supports in-process file handlers, icon themes, and side panels on Windows x64, Linux x86_64 and arm64 (glibc), and Android. Use CMake 3.24 or later. Building the Linux host requires OpenSSL development headers (`libssl-dev` on Debian and Ubuntu). Windows and Linux plugins use the same shared HuxerUI SDK as the host. Build the `FreeIDE-plugin-sdk` target to publish the headers and ABI stamp for your platform. Android plugin builds also use the shared runtime published by that target and `ANDROID_STL=c++_shared`. See the [standalone `.note` example](plugins/note/README.md) for a Windows file handler.
 
 Open **File actions → Plugins → Install plugin…** and select a `.fpk` file. FreeIDE reads the package manifest to show the plugin ID, version, platform, and extensions. Approve the package to start extraction and installation. The Plugins page shows the progress and the latest installation log.
 
-Package the generated directory with `python3 examples/preview/plugin-sdk/pack_fpk.py PACKAGE_DIR OUTPUT.fpk` from the repository root. An `.fpk` is a ZIP archive with root `plugin.json`, one native module, optional `resources/`, and optional license notices. Windows and Android each require their matching package. See the [Material Icon Theme](plugins/material_icon/README.md) and [side panel](plugins/side_panel/README.md) examples.
+Package the generated directory with `python3 examples/preview/plugin-sdk/pack_fpk.py PACKAGE_DIR OUTPUT.fpk` from the repository root. An `.fpk` is a ZIP archive with root `plugin.json`, one native module, optional `resources/`, and optional license notices. Use the package that matches the host platform, architecture, and C++ ABI. See the [Material Icon Theme](plugins/material_icon/README.md) and [side panel](plugins/side_panel/README.md) examples.
 
 ## Sidebar and document library
 

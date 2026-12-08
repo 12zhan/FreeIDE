@@ -33,6 +33,9 @@ else ()
     # The desktop project also defines a worker and developer tools.
     set_property(DIRECTORY "${freeide_pluginkit_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
     target_link_libraries(FreeIDE PRIVATE HuxerUI::PluginKit)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_target_properties(FreeIDE PROPERTIES ENABLE_EXPORTS ON)
+    endif ()
 endif ()
 if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC
         AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 19
@@ -42,7 +45,10 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC
         TARGET_DIRECTORY huxerui_pluginkit APPEND PROPERTY COMPILE_OPTIONS /Od)
 endif ()
 
-target_compile_definitions(FreeIDE PRIVATE FREEIDE_HAS_PLUGINKIT=1)
+_hpk_package_target(pluginkit_package_target)
+target_compile_definitions(FreeIDE PRIVATE
+    FREEIDE_HAS_PLUGINKIT=1
+    FREEIDE_PLUGINKIT_PACKAGE_TARGET="${pluginkit_package_target}")
 target_include_directories(FreeIDE PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
 
 include("${CMAKE_CURRENT_LIST_DIR}/FpkMiniz.cmake")
@@ -58,12 +64,20 @@ if (WIN32)
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${fpk_miniz_license}"
             "$<TARGET_FILE_DIR:FreeIDE>/LICENSE-miniz.txt"
         VERBATIM)
-    if (HUXERUI_PACKAGE)
-        get_target_property(app_install_component FreeIDE HUXERUI_APPLICATION_INSTALL_COMPONENT)
-        install(FILES "${pluginkit_license}" DESTINATION . RENAME LICENSE-Lib-PluginKit.txt
-            COMPONENT "${app_install_component}")
-        install(FILES "${fpk_miniz_license}" DESTINATION . RENAME LICENSE-miniz.txt
-            COMPONENT "${app_install_component}")
+endif ()
+if (HUXERUI_PACKAGE AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    set(plugin_notice_directory .)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND HUXERUI_LINUX_SYSTEM_PACKAGE)
+        set(plugin_notice_directory usr/share/doc/freeide)
+    endif ()
+    get_target_property(app_install_component FreeIDE HUXERUI_APPLICATION_INSTALL_COMPONENT)
+    install(FILES "${pluginkit_license}" DESTINATION "${plugin_notice_directory}"
+        RENAME LICENSE-Lib-PluginKit.txt COMPONENT "${app_install_component}")
+    install(FILES "${fpk_miniz_license}" DESTINATION "${plugin_notice_directory}"
+        RENAME LICENSE-miniz.txt COMPONENT "${app_install_component}")
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        install(FILES "${CMAKE_CURRENT_LIST_DIR}/../platform/linux/package/LICENSE-OpenSSL.txt"
+            DESTINATION "${plugin_notice_directory}" COMPONENT "${app_install_component}")
     endif ()
 endif ()
 

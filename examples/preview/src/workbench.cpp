@@ -2548,13 +2548,7 @@ PluginPackagePreview ReadPluginPreview(const fpk::Archive& archive, std::string 
   const auto version = manifest.at("version").get<std::string>();
   if (manifest.at("schema_version") != 1 || !freeide::plugins::detail::IsIdentity(id) ||
       !freeide::plugins::detail::IsIdentity(version)) throw std::runtime_error("Invalid plugin manifest identity");
-#if defined(_WIN32)
-  constexpr auto target = "windows-x86_64-msvc";
-#elif defined(__aarch64__)
-  constexpr auto target = "android-arm64-v8a";
-#else
-  constexpr auto target = "android-x86_64";
-#endif
+  constexpr auto target = FREEIDE_PLUGINKIT_PACKAGE_TARGET;
   if (manifest.at("target") != target) throw std::runtime_error(std::string("Expected a plugin for ") + target);
   const auto modes = manifest.at("execution_modes").get<std::vector<std::string>>();
   if (std::ranges::find(modes, "in_process") == modes.end()) throw std::runtime_error("Expected an in-process plugin");

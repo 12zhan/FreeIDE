@@ -41,7 +41,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WorkspaceTabRecord, id, name, lo
                                                package, library_document, reading_position, read_only)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WorkspaceWindowRecord, id, folders, tabs, selected, sidebar_width,
                                                sidebar_visible, showing_outline, files_open, recents_open, library_expanded,
-                                               left_panel, right_panel, right_panel_width)
+                                               left_panel, right_panel, right_panel_width, bottom_panel, bottom_panel_height)
 NLOHMANN_JSON_SERIALIZE_ENUM(RecentKind, {{RecentKind::File, "file"}, {RecentKind::Folder, "folder"},
                                         {RecentKind::Package, "package"}})
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WorkspaceRecentRecord, id, name, location, kind, library_document)
@@ -81,7 +81,7 @@ WorkspaceRecord Load(const std::optional<File>& directory) {
     constexpr auto max_id = std::numeric_limits<std::uint64_t>::max();
     for (const auto& window : record.windows) {
       if (window.id.empty() || !windows.insert(window.id).second || !std::isfinite(window.sidebar_width) ||
-          !std::isfinite(window.right_panel_width)) {
+          !std::isfinite(window.right_panel_width) || !std::isfinite(window.bottom_panel_height)) {
         return {};
       }
       std::set<std::uint64_t> folders;

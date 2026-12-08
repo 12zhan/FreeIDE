@@ -3,10 +3,21 @@
 #include "freeide_contract_identity.h"
 #include <huxerui/view.h>
 
+#include <functional>
+#include <memory>
+
 namespace freeide::plugins {
 
 /// The preferred side of the FreeIDE workbench.
-enum class SidePanelSide { Left, Right };
+enum class SidePanelSide { Left, Right, Bottom };
+
+/// Host callbacks provided to mounted side-panel plugins via UseEnvironment<SidePanelHost>().
+struct SidePanelHost {
+  std::shared_ptr<const std::function<void()>> close;
+
+  static SidePanelHost Default() { return {}; }
+  bool operator==(const SidePanelHost& other) const { return close == other.close; }
+};
 
 class SidePanel {
 public:
@@ -17,7 +28,7 @@ public:
     virtual huxerui::View Content() = 0;
 };
 
-// Each manifest entry declares an id (unique within the package), a title, a side ("left" or "right"),
+// Each manifest entry declares an id (unique within the package), a title, a side ("left", "right", or "bottom"),
 // and an optional icon hint. FreeIDE uses a default glyph when it does not recognize the hint.
 inline constexpr huxerui::pluginkit::ExtensionPoint<SidePanel> SidePanels{"freeide.side-panels"};
 

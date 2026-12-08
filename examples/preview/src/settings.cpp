@@ -106,6 +106,10 @@ FolioSettings LoadSettings(const std::optional<File>& directory) {
     const auto value = line.substr(separator + 1);
     if (key == "theme" && (value == system_theme || std::ranges::find(themes, value, &ThemePreset::id) != themes.end())) {
       settings.theme = value;
+    } else if (key == "language" &&
+               (value == "en" || value == "zh" || value == "ja" || value == "ko" ||
+                value == "de" || value == "fr" || value == "es")) {
+      settings.language = value;
     } else if (key == "ui_font_percent") {
       int percent = 0;
       const auto end = value.data() + value.size();
@@ -138,6 +142,7 @@ FolioSettings LoadSettings(const std::optional<File>& directory) {
 std::string SerializeSettings(const FolioSettings& settings) {
   auto content = "theme=" + settings.theme + "\ntext_size=" + std::to_string(settings.editor.text_size) +
       "\nreading_width=" + std::to_string(settings.editor.reading_width) + "\n";
+  if (!settings.language.empty()) content += "language=" + settings.language + "\n";
   if (settings.ui_font_percent != 100) content += "ui_font_percent=" + std::to_string(settings.ui_font_percent) + "\n";
   if (!settings.editor.code_font.empty()) content += "code_font=" + settings.editor.code_font + "\n";
   if (settings.editor.use_system_code_font) content += "use_system_code_font=1\n";
@@ -559,7 +564,56 @@ View SettingsAppearance() {
   const auto& settings = store->Get();
   const auto draft_scale = UseState(std::optional<float>{});
   const float displayed_scale = draft_scale.Get().value_or(static_cast<float>(settings.ui_font_percent));
+  const auto language_menu = UseMenu();
+  const auto language_anchor = UseViewHandle();
+  static constexpr std::array<std::pair<const char*, const char*>, 7> kLanguages{{
+      {"en", "English"},
+      {"zh", "简体中文"},
+      {"ja", "日本語"},
+      {"ko", "한국어"},
+      {"de", "Deutsch"},
+      {"fr", "Français"},
+      {"es", "Español"},
+  }};
+  StringVariant current_language = l10n::follow_system;
+  for (const auto& [tag, label] : kLanguages) {
+    if (settings.language == tag) {
+      current_language = StringVariant(label);
+      break;
+    }
+  }
+  auto language_dropdown = Row{
+      Text(std::move(current_language), TextRole::Label).With(Grow()),
+      Image(app::images::chevron_down).Tint(theme.colors.on_surface_variant)
+          .With(Frame{.width = 16.0F, .height = 16.0F}, Semantics{.hidden = true}),
+  }.With(Frame{.width = 180.0F, .height = 36.0F},
+         Padding(EdgeInsets::Symmetric(12.0F, 6.0F)), Spacing(8.0F),
+         CrossAlign(CrossAxisAlignment::Center),
+         Background(theme.colors.surface_container),
+         Border(theme.colors.outline, 1.0F),
+         CornerRadius(theme.shapes.small),
+         Focusable{}, PointerCursor(PointerCursorKind::Hand), theme.interactions.indication,
+         language_anchor,
+         Semantics{.role = SemanticRole::Button, .label = l10n::ui_language, .identifier = "ui-language-dropdown"})
+   .OnClick([language_menu, language_anchor, store] {
+     std::vector<MenuEntry> entries;
+     const auto set_lang = [store](std::string tag) {
+       auto next = store->Get();
+       if (next.language == tag) return;
+       next.language = std::move(tag);
+       store->Set(std::move(next));
+     };
+     entries.emplace_back(MenuItem(l10n::follow_system, [set_lang] { set_lang({}); }));
+     entries.emplace_back(MenuSection{});
+     for (const auto& [tag, label] : kLanguages) {
+       entries.emplace_back(MenuItem(label, [set_lang, tag = std::string(tag)] { set_lang(tag); }));
+     }
+     language_menu.Show(language_anchor, std::move(entries));
+   });
   return Column{
+    Row{SectionLabel(l10n::ui_language, theme), Row{}.With(Grow()), std::move(language_dropdown)}
+        .With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
+    Divider(),
     Row{SectionLabel(l10n::ui_font_scale, theme).With(Grow()),
         SettingsLabel(std::to_string(static_cast<int>(displayed_scale)) + "%", theme)}
         .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),

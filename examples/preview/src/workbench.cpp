@@ -457,6 +457,9 @@ struct FolioState {
   State<std::vector<Target>> pending_files{std::vector<Target>{}};
   std::vector<std::weak_ptr<Workspace>> windows;
   State<std::uint64_t> window_revision{0};
+  bool tray_installed = false;
+  State<bool> tray_quitting{false};
+  std::optional<Locale> tray_locale;
   DocumentId next_document = 0;
   unsigned next_draft = 0;
 
@@ -602,6 +605,27 @@ struct FolioState {
       }
     }
     return first;
+  }
+
+  void ContinueTrayQuit(const ApplicationHandle& application) const {
+    if (!tray_quitting.Get()) return;
+    if (const auto owner = ActivationWindow()) {
+      owner->window->Show();
+      owner->window->Activate();
+      owner->window->Close();
+    } else {
+      application.Quit();
+    }
+  }
+
+  void RequestTrayQuit(const ApplicationHandle& application) {
+    if (tray_quitting.Get() || deleting_library_entries.Get() || restoring.Get()) return;
+    if (std::ranges::any_of(windows, [](const auto& weak) {
+          const auto owner = weak.lock();
+          return owner && owner->closing.Get();
+        })) return;
+    tray_quitting = true;
+    ContinueTrayQuit(application);
   }
 
   void PersistRecent() const {
@@ -816,8 +840,8 @@ public:
   bool modal_sidebar;
 
   bool Available() const {
-    return !folio->deleting_library_entries.Get() && !workspace->picking.Get() && !workspace->closing.Get() &&
-        !workspace->showing_open_issues.Get();
+    return !folio->tray_quitting.Get() && !folio->deleting_library_entries.Get() && !workspace->picking.Get() &&
+        !workspace->closing.Get() && !workspace->showing_open_issues.Get();
   }
   bool CanExecute(FolioCommand command) const;
   void Execute(FolioCommand command, bool keyboard = false) const;
@@ -3691,13 +3715,20 @@ void WorkbenchActions::FinishClose() const {
     workspace->PruneFolders();
     folio->Persist(*workspace);
   } else {
-    folio->Forget(*workspace);
+    if (folio->tray_quitting.Get()) {
+      folio->Persist(*workspace);
+    } else {
+      folio->Forget(*workspace);
+    }
     workspace->allow_close = true;
     window.Close();
   }
 }
 
-void WorkbenchActions::CancelClose() const { workspace->closing = nullptr; }
+void WorkbenchActions::CancelClose() const {
+  workspace->closing = nullptr;
+  folio->tray_quitting = false;
+}
 
 void TrackReadingPosition(const WorkbenchActions& actions, const Tab& tab, const RichEditorController& editor, bool active) {
   constexpr float reading_line = 24.0F;
@@ -5331,6 +5362,41 @@ View WorkbenchBar(WorkbenchActions actions, bool desktop) {
   }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface_container));
 }
 
+void ShowTrayWindow(const FolioState& folio, const ApplicationHandle& application) {
+  if (folio.tray_quitting.Get()) return;
+  if (const auto owner = folio.ActivationWindow()) {
+    owner->window->Show();
+    owner->window->Activate();
+  } else {
+    application.OpenWindow(App, FolioWindowOptions());
+  }
+}
+
+void UpdateTray(const std::shared_ptr<FolioState>& folio, const ApplicationHandle& application,
+                const std::shared_ptr<Resources>& resources, const Locale& locale) {
+  if (!folio->tray_installed || folio->tray_locale == locale) return;
+  auto configuration = resources->Configuration();
+  configuration.locale = locale;
+  const auto label = [&](StringVariant key) { return resources->GetString(key, configuration); };
+  const auto weak = std::weak_ptr(folio);
+  const auto show = [weak, application] {
+    if (const auto active = weak.lock()) ShowTrayWindow(*active, application);
+  };
+  application.SystemTray().Show(app::images::tray_icon, {.tooltip = FREEIDE_APP_NAME, .menu = {
+      MenuItem(label(l10n::tray_show_window), show),
+      MenuItem(label(l10n::new_window), [weak, application] {
+        if (const auto active = weak.lock(); active && !active->tray_quitting.Get()) {
+          application.OpenWindow(App, FolioWindowOptions());
+        }
+      }),
+      MenuSection{},
+      MenuItem(label(l10n::tray_quit), [weak, application] {
+        if (const auto active = weak.lock()) active->RequestTrayQuit(application);
+      }),
+  }});
+  folio->tray_locale = locale;
+}
+
 } // namespace
 
 void InstallFolio(ApplicationContext& context) {
@@ -5343,6 +5409,9 @@ void InstallFolioWithWorkspace(ApplicationContext& context, std::shared_ptr<Work
   const auto folio = std::make_shared<FolioState>();
   context.Provide(folio);
   const auto application = UseApplication();
+  // Installed only for the production desktop host. A Linux tray watcher can
+  // connect after this application hook returns.
+  folio->tray_installed = !store && !data_directory && application.SupportsMultipleWindows();
   try {
     if (!data_directory) {
       data_directory = application.Directories().data_directory;
@@ -5392,6 +5461,20 @@ void InstallFolioWithWorkspace(ApplicationContext& context, std::shared_ptr<Work
   }
   folio->settings = std::make_shared<SettingsStore>(std::move(data_directory));
   context.Provide(folio->settings);
+  if (folio->tray_installed) {
+    try {
+      const auto weak = std::weak_ptr(folio);
+      application.SystemTray().OnActivate([weak, application] {
+        if (const auto active = weak.lock()) ShowTrayWindow(*active, application);
+      });
+      const auto resources = UseService<Resources>();
+      const auto& language = folio->settings->Get().language;
+      UpdateTray(folio, application, resources,
+                 language.empty() ? resources->Configuration().locale : Locale::FromLanguageTag(language));
+    } catch (const std::exception&) {
+      folio->tray_installed = false;
+    }
+  }
   if (const auto& startup = application.StartupActivation()) folio->QueueActivation(*startup);
   context.OnActivation([folio](ApplicationActivation activation) { folio->QueueActivation(activation); });
 }
@@ -5488,14 +5571,22 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
       UseTaskScope(), application_tasks, UseDialog(), UseViewHandle(),
       UseViewHandle(), sidebar_open, modal_sidebar,
   };
-  Lifecycle([folio, workspace, window, application_tasks] {
+  const auto locale = UseEnvironment<Locale>();
+  Lifecycle([folio, application, resources = actions.resources, locale] {
+    try {
+      UpdateTray(folio, application, resources, locale);
+    } catch (const std::exception&) {
+      // Keep the previous tray presentation if a resource cannot be resolved.
+    }
+  }, locale);
+  Lifecycle([folio, workspace, window, application, application_tasks] {
     workspace->window = window;
     folio->windows.push_back(workspace);
     folio->window_revision = folio->window_revision.Get() + 1;
     if (!workspace->restoring.Get()) {
       folio->Persist(*workspace);
     }
-    return [folio, workspace, application_tasks] {
+    return [folio, workspace, application, application_tasks] {
       if (folio->tab_drag && folio->tab_drag->source.lock() == workspace) {
         folio->tab_drag.reset();
         folio->tab_destination.reset();
@@ -5522,13 +5613,18 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
           directories.push_back(*tab->working_directory);
         }
       }
-      if (!directories.empty()) {
-        application_tasks.Launch([directories = std::move(directories)]() -> Task<void> {
-          for (const auto& directory : directories) {
-            (void)co_await directory.DeleteRecursivelyAsync();
+      // Posting to a closed application scope is harmless during native shutdown.
+      application_tasks.Post([folio, application, application_tasks, directories = std::move(directories)]() mutable {
+        application_tasks.Launch([folio, application, directories = std::move(directories)]() -> Task<void> {
+          for (const auto& directory : directories) (void)co_await directory.DeleteRecursivelyAsync();
+          if (folio->tray_quitting.Get()) {
+            folio->ContinueTrayQuit(application);
+          } else if (application.SupportsMultipleWindows() && !folio->ActivationWindow() &&
+                     (!folio->tray_installed || !application.SystemTray().IsAvailable())) {
+            application.Quit();
           }
         });
-      }
+      });
     };
   }, workspace);
   Lifecycle([actions] {

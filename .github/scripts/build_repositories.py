@@ -78,8 +78,9 @@ def validate_deb(path, version):
         if ":" in line:
             k, v = line.split(":", 1)
             parsed[k.strip()] = v.strip()
-    if parsed.get("Architecture") != "amd64":
-        raise RuntimeError(f"Unexpected deb architecture in {path}: {parsed.get('Architecture')!r}")
+    expected_version, _, _ = package_versions(version)
+    if parsed != {"Package": "freeide", "Architecture": "amd64", "Version": expected_version}:
+        raise RuntimeError(f"Unexpected deb name, architecture, or version in {path}: {parsed!r}")
     listing = text(["dpkg-deb", "--contents", str(path)])
     names = []
     for line in listing.splitlines():
@@ -100,9 +101,10 @@ def validate_deb(path, version):
 
 
 def validate_rpm(path, version):
-    arch = text(["rpm", "-qp", "--qf", "%{ARCH}", str(path)]).strip()
-    if arch != "x86_64":
-        raise RuntimeError(f"Unexpected rpm architecture in {path}: {arch!r}")
+    _, expected_version, expected_release = package_versions(version)
+    identity = text(["rpm", "-qp", "--qf", "%{NAME}\t%{ARCH}\t%{VERSION}\t%{RELEASE}", str(path)]).strip().split("\t")
+    if identity != ["freeide", "x86_64", expected_version, expected_release]:
+        raise RuntimeError(f"Unexpected rpm name, architecture, or version in {path}: {identity!r}")
     listing = text(["rpm", "-qpl", str(path)])
     names = [line.strip() for line in listing.splitlines() if line.strip()]
     check_payload_paths(names, path)
@@ -188,7 +190,8 @@ def build_rpm(root, fingerprint, public_key, base_url, work):
     run(["rpm", "--dbpath", str(database), "--import", str(public_key)])
     for path in sorted(architecture.glob("*.rpm")):
         command = [
-            "rpmsign", "--define", f"_gpg_name {fingerprint}",
+            "rpmsign", "--define", f"__gpg {shutil.which('gpg') or 'gpg'}",
+            "--define", f"_gpg_name {fingerprint}",
             "--define", f"_openpgp_sign_id {fingerprint}",
             "--define", "_gpg_digest_algo sha256", "--define", "_openpgp_sign gpg",
             "--define", f"_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file {passphrase}",

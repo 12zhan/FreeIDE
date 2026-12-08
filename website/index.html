@@ -39,26 +39,7 @@
     <section id="repositories">
       <h2>Linux 软件仓库</h2>
       <p>仅收录公开的稳定 Release；预发布版本不会进入稳定仓库。当前架构为 amd64 / x86_64。安装前需要可用的 GTK 4 图形环境。</p>
-      <p>仓库签名密钥指纹：<code class="fingerprint">@FINGERPRINT@</code>。</p>
-
-      <h3 id="apt-title">Debian / Ubuntu · APT</h3>
-      <p>先安装 <code>curl</code> 与 <code>ca-certificates</code>，再执行：</p>
-      <pre tabindex="0" role="region" aria-labelledby="apt-title"><code>sudo install -d -m 0755 /etc/apt/keyrings
-curl --fail --location --proto '=https' '@BASE_URL@/apt/freeide.asc' \
-  | sudo tee /etc/apt/keyrings/freeide.asc &gt; /dev/null
-sudo chmod 0644 /etc/apt/keyrings/freeide.asc
-printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/freeide.asc] @BASE_URL@/apt stable main' \
-  | sudo tee /etc/apt/sources.list.d/freeide.list
-sudo apt update
-sudo apt install freeide</code></pre>
-      <p><a href="apt/dists/stable/InRelease">APT 签名索引</a> · <a href="apt/freeide.asc">APT 公开密钥</a></p>
-
-      <h3 id="rpm-title">Fedora / RPM · DNF</h3>
-      <pre tabindex="0" role="region" aria-labelledby="rpm-title"><code>sudo curl --fail --location --proto '=https' \
-  '@BASE_URL@/rpm/freeide.repo' --output /etc/yum.repos.d/freeide.repo
-sudo dnf install freeide</code></pre>
-      <p>首次导入密钥时核对上方指纹。配置同时启用包签名 <code>gpgcheck=1</code> 和元数据签名 <code>repo_gpgcheck=1</code>。</p>
-      <p><a href="rpm/freeide.repo">DNF 仓库配置</a> · <a href="rpm/x86_64/repodata/repomd.xml.asc">RPM 元数据签名</a> · <a href="rpm/freeide.asc">RPM 公开密钥</a></p>
+      @REPOSITORY_INSTALLATION@
     </section>
   </main>
   <footer>

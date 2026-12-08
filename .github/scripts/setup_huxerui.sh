@@ -4,6 +4,7 @@ set -euo pipefail
 version=0.5.5
 xlings install "xim:huxerui@$version" --yes --agent --use
 actual=$(huxerui --version)
+actual=${actual%$'\r'}
 if [[ "$actual" != "huxerui $version" ]]; then
     printf 'Expected HuxerUI %s, found %s\n' "$version" "$actual" >&2
     exit 1

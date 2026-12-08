@@ -17,6 +17,8 @@ endif ()
 
 if (MSVC)
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+elseif (APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "AppleClang")
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fexperimental-library>)
 endif ()
 
 file(GLOB_RECURSE APP_SOURCE_FILES CONFIGURE_DEPENDS

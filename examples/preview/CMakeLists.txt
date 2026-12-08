@@ -107,7 +107,7 @@ endfunction()
 # Switch this pin to upstream Lib-RichEditor once it includes the custom syntax
 # API and the Windows SweetLine profile fix used by FreeIDE.
 freeide_resolve_editor_source(RICHEDITOR Lib-RichEditor "../.."
-        https://github.com/12zhan/FreeIDE.git 0da85d53117bca2f12f43399e41225c0706a21af
+        https://github.com/Free-IDE/FreeIDE.git 0da85d53117bca2f12f43399e41225c0706a21af
         freeide_richeditor_source_dir)
 freeide_resolve_editor_source(CODEEDITOR Lib-CodeEditor "../../third_party/Lib-CodeEditor"
         https://github.com/HuxerUI/Lib-CodeEditor.git 4e67fd0c33a927f49727f22b90b02862ddd7d3ab

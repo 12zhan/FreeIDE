@@ -23,7 +23,7 @@ namespace {
 using namespace huxerui;
 using Json = nlohmann::json;
 constexpr std::size_t max_index_bytes = 1024 * 1024;
-constexpr auto index_url = "https://12zhan.github.io/FreeIDE/plugins.json";
+constexpr auto index_url = "https://free-ide.github.io/FreeIDE/plugins.json";
 
 bool IsHttps(std::string_view url) {
   if (!url.starts_with("https://") || url.size() > 2048 || url.find_first_of("#\\") != url.npos ||

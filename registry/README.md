@@ -1,6 +1,6 @@
 # FreeIDE 插件索引
 
-[GitHub Pages 上的 `plugins.json`](https://12zhan.github.io/FreeIDE/plugins.json) 由 [.github/scripts/build_plugin_registry.py](../.github/scripts/build_plugin_registry.py) 从 [registry/plugins.json](plugins.json) 校验并生成。索引初始为空，待真实发行包提交后再收录。
+[GitHub Pages 上的 `plugins.json`](https://free-ide.github.io/FreeIDE/plugins.json) 由 [.github/scripts/build_plugin_registry.py](../.github/scripts/build_plugin_registry.py) 从 [registry/plugins.json](plugins.json) 校验并生成。已发布的旧版客户端仍可访问 [兼容索引](https://12zhan.github.io/FreeIDE/plugins.json)。
 
 ## 提交插件发行记录
 

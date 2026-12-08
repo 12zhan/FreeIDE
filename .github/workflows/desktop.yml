@@ -100,3 +100,15 @@ jobs:
           path: dist/FreeIDE-*
           if-no-files-found: error
           retention-days: 14
+
+      - name: Package Windows plugin SDK
+        if: matrix.slug == 'windows-x86_64'
+        run: python3 .github/scripts/package_plugin_sdk.py windows-x86_64
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.slug == 'windows-x86_64'
+        with:
+          name: FreeIDE-plugin-sdk-windows-x86_64
+          path: dist/FreeIDE-plugin-sdk-*-windows-x86_64.zip
+          if-no-files-found: error
+          retention-days: 14

@@ -115,6 +115,8 @@ jobs:
               f'FreeIDE-{version}-macos-arm64.tar.xz',
               f'FreeIDE-{version}-android-arm64.apk',
               f'FreeIDE-{version}-ios-arm64-unsigned.ipa',
+              f'FreeIDE-plugin-sdk-{version}-windows-x86_64.zip',
+              f'FreeIDE-plugin-sdk-{version}-android-arm64.zip',
           }
           directory = Path('dist')
           actual = {path.name for path in directory.iterdir()}

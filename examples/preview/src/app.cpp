@@ -626,11 +626,10 @@ View App() {
   const auto& settings = UseService<folio::SettingsStore>()->Get();
   const auto brightness = settings.theme == folio::system_theme ? UseSystemThemeBrightness() : ThemeBrightness::Light;
   const auto dispatch = UseState(folio::WorkbenchKeyHandler{});
-  View content = Theme(folio::FolioTheme(folio::ResolveTheme(settings.theme, brightness), settings.ui_font_percent),
-                       folio::Workbench(dispatch));
-  if (!settings.language.empty()) {
-    content = ProvideEnvironment(Locale::FromLanguageTag(settings.language), std::move(content));
-  }
+  const auto locale = settings.language.empty() ? UseEnvironment<Locale>() : Locale::FromLanguageTag(settings.language);
+  auto content = ProvideEnvironment(locale,
+      Theme(folio::FolioTheme(folio::ResolveTheme(settings.theme, brightness), settings.ui_font_percent),
+            folio::Workbench(dispatch)));
   // The application root receives keys even when no child control owns focus.
   return Stack {
     std::move(content),
@@ -645,6 +644,7 @@ const Application application{
     {
         .window = folio::FolioWindowOptions(),
         .show_debug_overlay = false,
+        .quit_on_last_window_closed = false,
         .application_hooks = {folio::InstallFolio},
         .window_hooks = {folio::InstallWorkbench},
     }

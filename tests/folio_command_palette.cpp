@@ -14,6 +14,7 @@
 #include "../examples/preview/src/drop_copy.h"
 #include "../examples/preview/src/drop_feedback.h"
 #include "../examples/preview/src/file_open.h"
+#include "../examples/preview/src/settings.h"
 #include "../examples/preview/src/web_url.h"
 #include "../examples/preview/src/workbench.h"
 #include "../examples/preview/src/workspace_store.h"
@@ -355,6 +356,44 @@ void WorkspaceStorage(const File& directory) {
 View WorkspaceFixture() {
   const auto window = UseWindow();
   return Column {App().With(Grow()), Button("Request window close").OnClick([window] { window.Close(); })};
+}
+
+void LocaleKeepsEditorMounted(const File& directory, const char* package_path) {
+  using namespace folio;
+  const auto file = directory.Child("Unsaved.cpp");
+  Check(directory.CreateDirectories() && file.WriteString("int original;\n"), "Write the locale switch fixture");
+  std::shared_ptr<SettingsStore> settings;
+  const Application app(App, {
+      .show_debug_overlay = false,
+      .application_hooks = {[&](ApplicationContext& context) {
+        auto store = std::make_shared<WorkspaceStore>(directory);
+        store->Set({.active_window = "locale", .windows = {{.id = "locale", .tabs = {{.id = 1,
+            .name = file.Name(), .location = {file.Path(), true}}}, .selected = 1}}});
+        InstallFolioWithWorkspace(context, std::move(store), directory);
+        settings = UseService<SettingsStore>();
+      }},
+      .window_hooks = {InstallWorkbench},
+  });
+  UiTest ui(app, {.viewport = {920, 680}, .resources = {.locale = Locale::FromLanguageTag("en")},
+                  .resource_provider = std::make_shared<PackageResources>(package_path)});
+  const auto article = ui.FindSemantics(UiSemanticSelector::Identifier("article-editor"));
+  WaitForFixture(ui, [&] { return article.Exists() && article.One().value == "int original;\n"; });
+  ui.Find(UiSelector::Key("source-editor")).Tap();
+  Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = "draft"}});
+  const auto draft = article.One().value;
+  Check(draft.find("draft") != std::string::npos, "The fixture has an unsaved edit");
+  const auto file_actions = [&](std::string_view label) {
+    return ui.FindSemantics(UiSemanticSelector::Label(std::string(label))).One().id;
+  };
+  const auto workbench_control = file_actions("File actions");
+  for (const auto& [language, label] : {std::pair{"zh", "文件操作"}, std::pair{"", "File actions"}}) {
+    auto next = settings->Get();
+    next.language = language;
+    settings->Set(std::move(next));
+    ui.Pump(200ms);
+    Check(article.One().value == draft, "A locale change keeps the unsaved draft");
+    Check(file_actions(label) == workbench_control, "A locale change updates labels without remounting the workbench");
+  }
 }
 
 void WorkspaceRestoreFlow(const File& directory, const char* package_path) {
@@ -1239,6 +1278,7 @@ int main(int argc, char** argv) {
       });
       UiTest ui(storage);
     }
+    LocaleKeepsEditorMounted(directory.Child("locale"), argv[1]);
     WorkspaceRestoreFlow(directory.Child("flow"), argv[1]);
     ReadingPositionFlow(directory.Child("reading-flow"), argv[1]);
     ReadingModeFlow(directory.Child("mode-flow"), argv[1]);

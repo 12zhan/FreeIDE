@@ -43,18 +43,9 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC
 endif ()
 
 _hpk_package_target(freeide_plugin_target)
-_hpk_set_abi(FreeIDE)
 target_compile_definitions(FreeIDE PRIVATE FREEIDE_HAS_PLUGINKIT=1
-    FREEIDE_PLUGIN_TARGET="${freeide_plugin_target}" FREEIDE_PLUGIN_HOST_VERSION="${PROJECT_VERSION}")
-# Reuse the pinned PluginKit platform SHA-256 adapter for downloaded archives.
-target_include_directories(FreeIDE PRIVATE "${CMAKE_CURRENT_LIST_DIR}" "${freeide_pluginkit_SOURCE_DIR}/src")
-if (ANDROID)
-    target_include_directories(FreeIDE PRIVATE "${freeide_pluginkit_SOURCE_DIR}/platform/android/src/main/cpp")
-    target_link_libraries(FreeIDE PRIVATE hpk_android)
-elseif (WIN32)
-    target_include_directories(FreeIDE PRIVATE "${freeide_pluginkit_SOURCE_DIR}/platform/windows/src")
-    target_link_libraries(FreeIDE PRIVATE bcrypt)
-endif ()
+    FREEIDE_PLUGIN_TARGET="${freeide_plugin_target}")
+target_include_directories(FreeIDE PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
 
 include("${CMAKE_CURRENT_LIST_DIR}/FpkMiniz.cmake")
 target_link_libraries(FreeIDE PRIVATE freeide_fpk_miniz)

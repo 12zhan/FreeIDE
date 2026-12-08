@@ -14,6 +14,10 @@ ORG_GRADLE_PROJECT_folioBuildMathRenderer=OFF huxerui build android --abi arm64-
 
 See the [FreeIDE app guide](<examples/preview/README.md#build-from-a-separate-app-directory>) to build the app separately with pinned sources or local editor checkouts. The [app guide](<examples/preview/README.md>) also covers other platforms and editor settings. Lib-CodeEditor's component license is pending according to its upstream README.
 
+## Plugins
+
+Browse the [Free-IDE organization](https://github.com/Free-IDE) and open the developer’s Releases page. Download the `.fpk` for your platform and FreeIDE version, then select **Settings → Plugins → Install plugin…** in FreeIDE. Try the [side panel example](https://github.com/Free-IDE/plugin-side-panel/releases).
+
 ## Rich-text library reference
 
 FreeIDE includes the original C++20 Lib-RichEditor library. It supports paragraphs, headings, nested lists and quotes, code blocks, editable tables, images, links, and inline formatting. One editing session owns selection, IME composition, and undo/redo across the entire document.

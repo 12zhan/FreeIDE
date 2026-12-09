@@ -146,6 +146,24 @@ if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     set(SWEETLINE_BUILD_ANDROID_JNI OFF)
     set(SWEETLINE_BUILD_APPLE_FRAMEWORK OFF)
     set(SWEETLINE_BUILD_WASM_EMBIND OFF)
+    if (IOS AND NOT TARGET SweetLine3p::Oniguruma)
+        # Xcode SDK paths use iPhoneSimulator; upstream tests for lowercase simulator.
+        set(freeide_onig_arch "${CMAKE_OSX_ARCHITECTURES}")
+        if (folio_ios_sdk MATCHES "iphonesimulator")
+            set(freeide_onig_arch "simulator-${freeide_onig_arch}")
+        endif ()
+        set(freeide_onig_dir "${freeide_codeeditor_source_dir}/3dparty/SweetLine/3dparty/oniguruma")
+        set(freeide_onig_archive "${freeide_onig_dir}/lib/ios/${freeide_onig_arch}/release/libonig.a")
+        if (NOT EXISTS "${freeide_onig_archive}")
+            message(FATAL_ERROR "Missing Oniguruma archive for ${CMAKE_OSX_SYSROOT}: ${freeide_onig_archive}")
+        endif ()
+        add_library(freeide_ios_oniguruma STATIC IMPORTED GLOBAL)
+        set_target_properties(freeide_ios_oniguruma PROPERTIES
+            IMPORTED_LOCATION "${freeide_onig_archive}"
+            INTERFACE_INCLUDE_DIRECTORIES "${freeide_onig_dir}/include"
+            INTERFACE_COMPILE_DEFINITIONS "ONIG_STATIC=ON")
+        add_library(SweetLine3p::Oniguruma ALIAS freeide_ios_oniguruma)
+    endif ()
     include("${freeide_codeeditor_source_dir}/cmake/CodeEditorVendor.cmake")
     codeeditor_add_vendor("${freeide_codeeditor_source_dir}/3dparty/SweetLine" "${CMAKE_BINARY_DIR}/sweetline")
 

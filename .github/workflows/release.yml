@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Require a tag matching examples/preview/CMakeLists.txt version
+      - name: Require a tag matching CMakeLists.txt version
         id: version
         shell: bash
         run: |
@@ -33,10 +33,10 @@ jobs:
           import re
           from pathlib import Path
 
-          cmake_text = Path('examples/preview/CMakeLists.txt').read_text(encoding='utf-8')
+          cmake_text = Path('CMakeLists.txt').read_text(encoding='utf-8')
           ver_match = re.search(r'project\(\s*FreeIDE\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)\b', cmake_text)
           if not ver_match:
-              raise SystemExit('Could not locate FreeIDE VERSION in examples/preview/CMakeLists.txt')
+              raise SystemExit('Could not locate FreeIDE VERSION in CMakeLists.txt')
           version = ver_match.group(1)
 
           tag = os.environ['GITHUB_REF_NAME']

@@ -4,7 +4,7 @@ if (CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     enable_testing()
 endif ()
 
-set(preview "${CMAKE_CURRENT_LIST_DIR}/../../examples/preview")
+set(preview "${CMAKE_CURRENT_LIST_DIR}/../..")
 include("${preview}/plugin-sdk/FpkMiniz.cmake")
 add_executable(folio_fpk_tests archive.cpp "${preview}/src/fpk_archive.cpp")
 target_include_directories(folio_fpk_tests PRIVATE "${preview}/src")

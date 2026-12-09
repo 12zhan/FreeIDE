@@ -10,7 +10,7 @@ on:
       - '.github/workflows/pages.yml'
       - 'LICENSE'
       - 'THIRD_PARTY_NOTICES'
-      - 'examples/preview/platform/web/favicon.svg'
+      - 'platform/web/favicon.svg'
   release:
     types: [published, edited, deleted]
   workflow_run:

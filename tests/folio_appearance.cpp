@@ -10,15 +10,14 @@
 #include <stdexcept>
 #include <thread>
 
-#include "../examples/preview/src/appearance.h"
-#include "../examples/preview/src/labels.h"
-#include "../examples/preview/src/settings.h"
-#include "../examples/preview/src/plugin_install_ui.h"
-#include "../examples/preview/src/project_panel_layout.h"
+#include "../src/appearance.h"
+#include "../src/labels.h"
+#include "../src/settings.h"
+#include "../src/plugin_install_ui.h"
+#include "../src/project_panel_layout.h"
 #include "folio_test_resources.h"
 
 using namespace huxerui;
-using namespace huxerui::richeditor;
 using namespace huxerui::testing;
 using namespace folio;
 using namespace std::chrono_literals;
@@ -158,8 +157,6 @@ void SettingsFlow(Size viewport, std::optional<File> directory, bool compact,
   const auto editor_options = ui.Find(UiSelector::Key("editor-options"));
   editor_options.ScrollUntil(UiSelector::Key("text-size-2")).Tap();
   Check(checked("text-size-2"), "Document text size is selectable");
-  editor_options.ScrollUntil(UiSelector::Key("reading-width-2")).Tap();
-  Check(checked("reading-width-2"), "Reading width is selectable");
   const auto search = ui.FindSemantics(UiSemanticSelector::Identifier("navigation-search"));
   ui.TapAt(Center(search.One().bounds));
   ui.Find(UiSelector::Key("navigation-search-field")).EnterText("Keyboard");
@@ -179,7 +176,7 @@ void SettingsFlow(Size viewport, std::optional<File> directory, bool compact,
     ui.PumpUntil([&] {
       std::this_thread::sleep_for(2ms);
       const auto stored = directory->Child("settings.cfg").ReadString();
-      return stored.Succeeded() && stored.Value() == "theme=ember\ntext_size=19\nreading_width=920\n";
+      return stored.Succeeded() && stored.Value() == "theme=ember\ntext_size=19\n";
     });
   }
 }
@@ -208,6 +205,9 @@ void CodeSettingsPersistence(const File& directory) {
         Check(!restored.SyntaxFor("main.demo") && restored.SyntaxFor("main.new"), "Replacement updates suffix matching");
         restored.RemoveSyntax("sample");
         Check(SettingsStore(directory).Syntaxes().empty(), "Removal survives reopening settings");
+        Check(restored.InstallSyntax(R"json({"name":"source","fileSuffixes":[".md",".json"],"states":{"default":[{"pattern":"source","style":"keyword"}]}})json").empty() &&
+                  restored.SyntaxFor("notes.md") && restored.SyntaxFor("settings.json"),
+              "Markdown and JSON use configurable source syntax rules");
       }},
   });
   UiTest ui(app);
@@ -225,7 +225,7 @@ void CheckLoaded(const File& directory, FolioSettings expected) {
 
 #if !defined(__EMSCRIPTEN__)
 FolioSettings SettingsBeforeQuit() {
-  return {.theme = "lilac", .editor = {.text_size = 14, .reading_width = 560},
+  return {.theme = "lilac", .editor = {.text_size = 14},
           .shortcuts = {{"folio.find", {{Key::G, {.control = true}}}}}};
 }
 
@@ -265,28 +265,28 @@ const ShortcutCommand& Shortcut(std::string_view id) {
 
 void ShortcutChanges() {
   const auto& find = Shortcut("folio.find");
-  const auto& redo = Shortcut("editor.redo");
-  const auto& bold = Shortcut("editor.bold");
-  const KeyCombination control_y{Key::Y, {.control = true}};
+  const auto& open = Shortcut("folio.open");
+  const auto& save = Shortcut("folio.save");
+  const auto open_key = open.defaults.front();
   const KeyCombination control_f{Key::F, {.control = true}};
   const KeyCombination meta_f{Key::F, {.meta = true}};
-  const auto relocated = PlanShortcutChange({}, find, ShortcutKeys{control_y});
-  Check(relocated.conflicts == std::vector<ShortcutConflict>{{&redo, control_y}}, "Only Ctrl+Y conflicts");
-  auto expected_redo = ShortcutKeys(redo.defaults.begin(), redo.defaults.end());
-  std::erase(expected_redo, control_y);
-  Check(relocated.overrides.at("editor.redo") == expected_redo, "Redo retains every other default alias");
+  const auto relocated = PlanShortcutChange({}, find, ShortcutKeys{open_key});
+  Check(relocated.conflicts == std::vector<ShortcutConflict>{{&open, open_key}}, "Only the Open shortcut conflicts");
+  auto expected_open = ShortcutKeys(open.defaults.begin(), open.defaults.end());
+  std::erase(expected_open, open_key);
+  Check(relocated.overrides.at("folio.open") == expected_open, "Open retains every other default alias");
   const auto bindings = ResolveShortcuts(relocated.overrides);
-  const auto new_find = std::ranges::find(bindings.window, control_y, &WindowKeyBinding::keys);
+  const auto new_find = std::ranges::find(bindings.window, open_key, &WindowKeyBinding::keys);
   Check(std::ranges::find(bindings.window, control_f, &WindowKeyBinding::keys) == bindings.window.end() &&
             std::ranges::find(bindings.window, meta_f, &WindowKeyBinding::keys) == bindings.window.end() &&
             new_find != bindings.window.end() && new_find->command == FolioCommand::Find,
         "Find releases its previous keys and resolves to the replacement");
-  const auto restored = PlanShortcutChange(relocated.overrides, redo, std::nullopt);
-  Check(restored.conflicts == std::vector<ShortcutConflict>{{&find, control_y}} &&
-            restored.overrides.at("folio.find").empty() && !restored.overrides.contains("editor.redo"),
+  const auto restored = PlanShortcutChange(relocated.overrides, open, std::nullopt);
+  Check(restored.conflicts == std::vector<ShortcutConflict>{{&find, open_key}} &&
+            restored.overrides.at("folio.find").empty() && !restored.overrides.contains("folio.open"),
         "Single reset restores defaults and removes just the conflicting key from Find");
-  const auto cleared = PlanShortcutChange(restored.overrides, bold, ShortcutKeys{});
-  Check(cleared.conflicts.empty() && EffectiveShortcuts(cleared.overrides, bold).empty(), "Clear explicitly unbinds");
+  const auto cleared = PlanShortcutChange(restored.overrides, save, ShortcutKeys{});
+  Check(cleared.conflicts.empty() && EffectiveShortcuts(cleared.overrides, save).empty(), "Clear explicitly unbinds");
 
   const ShortcutKeys sample{
       {Key::Comma, {.shift = true, .control = true}},
@@ -299,17 +299,12 @@ void ShortcutChanges() {
             !ParseShortcutKeys("Control+Y,Control+Y") && !ParseShortcutKeys("Control+V") &&
             !ShortcutRecordingError({Key::Space, {.control = true}}).empty(),
         "Invalid keys are rejected and explicit unbindings survive parsing");
-  const auto& row = Shortcut("editor.table.row-after");
-  const KeyCombination control_shift_r{Key::R, {.shift = true, .control = true}};
-  ShortcutOverrides existing{{"editor.bold", {control_shift_r}}};
+  ShortcutOverrides existing{{"folio.save", {open_key}}};
   ReconcileShortcutOverrides(existing);
-  auto remaining = ShortcutKeys(row.defaults.begin(), row.defaults.end());
-  std::erase(remaining, control_shift_r);
-  Check(existing.at("editor.bold") == ShortcutKeys{control_shift_r} &&
-            existing.at("editor.table.row-after") == remaining,
+  Check(existing.at("folio.save") == ShortcutKeys{open_key} && existing.at("folio.open").empty(),
         "A newly added default does not replace a user's existing custom shortcut");
 
-  ShortcutOverrides ambiguous{{"folio.find", {control_y}}, {"editor.bold", {control_y}}, {"folio.settings", {}}};
+  ShortcutOverrides ambiguous{{"folio.find", {open_key}}, {"folio.save", {open_key}}, {"folio.settings", {}}};
   ReconcileShortcutOverrides(ambiguous);
   Check(ambiguous == ShortcutOverrides{{"folio.settings", {}}},
         "A corrupt file drops duplicate custom shortcuts and keeps unrelated overrides");
@@ -351,31 +346,32 @@ void ShortcutSettingsFlow(const File& directory, bool restore, const std::shared
     tap("shortcut-apply");
     wait_for_recorder_exit("A mouse click on the primary action dismisses the recorder");
   };
+  const auto find_label = "Find in document, " + ShortcutLabel(Shortcut("folio.open").defaults.front());
   if (!restore) {
     edit("shortcut-folio.find");
     ui.PressKey(Key::A, {.control = true});
     Check(ui.Find(UiSelector::Text("This key is reserved for clipboard or selection commands.")).Exists(),
           "The recorder starts focused and reports a reserved combination");
-    ui.PressKey(Key::Y, {.control = true});
-    Check(by_id("shortcut-conflict-editor.redo").Exists(), "Recording Ctrl+Y reports the specific conflicting alias");
+    ui.PressKey(Key::O, Shortcut("folio.open").defaults.front().modifiers);
+    Check(by_id("shortcut-conflict-folio.open").Exists(), "Recording the Open binding reports the specific conflicting alias");
     const auto cancel = UiSemanticSelector::AllOf(UiSemanticSelector::Role(SemanticRole::Button),
                                                   UiSemanticSelector::Label("Cancel"));
     ui.TapAt(Center(by_id("shortcut-dialog").Find(cancel).One().bounds), mouse);
     wait_for_recorder_exit("A mouse click on Cancel dismisses the recorder");
-    Check(!by_id("shortcut-dialog").Exists() && by_id("shortcut-folio.find").One().label != "Find in document, Ctrl + Y",
+    Check(!by_id("shortcut-dialog").Exists() && by_id("shortcut-folio.find").One().label != find_label,
           "A mouse click on Cancel dismisses the recorder without changing the shortcut");
     edit("shortcut-folio.find");
     ui.PressKey(Key::Escape);
     wait_for_recorder_exit("Escape still dismisses the recorder");
     edit("shortcut-folio.find");
-    ui.PressKey(Key::Y, {.control = true});
+    ui.PressKey(Key::O, Shortcut("folio.open").defaults.front().modifiers);
     apply();
-    Check(by_id("shortcut-folio.find").One().label == "Find in document, Ctrl + Y",
+    Check(by_id("shortcut-folio.find").One().label == find_label,
           "The settings list shows the new shortcut immediately");
   } else {
-    Check(by_id("shortcut-folio.find").One().label == "Find in document, Ctrl + Y",
+    Check(by_id("shortcut-folio.find").One().label == find_label,
           "Reopening the application restores the custom shortcut in the settings UI");
-    edit("shortcut-editor.redo");
+    edit("shortcut-folio.open");
     tap("shortcut-restore");
     Check(by_id("shortcut-conflict-folio.find").Exists(), "Restoring one command asks before reassigning its alias");
     apply();
@@ -397,12 +393,12 @@ void ShortcutSettingsFlow(const File& directory, bool restore, const std::shared
     Check(by_id("shortcut-folio.find").One().label != "Find in document, Unassigned",
           "Restore all brings back the default shortcuts");
   }
-  const std::string preferences = "theme=ember\ntext_size=19\nreading_width=920\n";
+  const std::string preferences = "theme=ember\ntext_size=19\n";
   ui.PumpUntil([&] {
     std::this_thread::sleep_for(2ms);
     const auto saved = directory.Child("settings.cfg").ReadString();
     return saved.Succeeded() && (restore ? saved.Value() == preferences
-        : saved.Value().starts_with(preferences) && saved.Value().find("shortcut.folio.find=Control+Y\n") !=
+        : saved.Value().starts_with(preferences) && saved.Value().find("shortcut.folio.find=" + SerializeShortcutKeys(Shortcut("folio.open").defaults) + "\n") !=
               std::string::npos);
   });
 }
@@ -634,17 +630,17 @@ int main(int argc, char** argv) {
     Check(legacy.CreateDirectories() &&
               legacy.Child("appearance.cfg").WriteString("theme=lilac\ntext_size=14\nreading_width=560\n"),
           "Write legacy preferences");
-    CheckLoaded(legacy, {.theme = "lilac", .editor = {.text_size = 14, .reading_width = 560}});
+    CheckLoaded(legacy, {.theme = "lilac", .editor = {.text_size = 14}});
     UiFontScaleFlow(directory.Child("ui-font"), resources);
     SettingsFlow({1060.0F, 500.0F}, std::nullopt, false, resources);
     SettingsFlow({360.0F, 600.0F}, directory, true, resources);
-    CheckLoaded(directory, {.theme = "ember", .editor = {.text_size = 19, .reading_width = 920}});
+    CheckLoaded(directory, {.theme = "ember", .editor = {.text_size = 19}});
     ShortcutSettingsFlow(directory, false, resources);
-    const auto remapped = PlanShortcutChange({}, Shortcut("folio.find"), ShortcutKeys{{Key::Y, {.control = true}}});
-    CheckLoaded(directory, {.theme = "ember", .editor = {.text_size = 19, .reading_width = 920},
+    const auto remapped = PlanShortcutChange({}, Shortcut("folio.find"), ShortcutKeys{Shortcut("folio.open").defaults.front()});
+    CheckLoaded(directory, {.theme = "ember", .editor = {.text_size = 19},
                             .shortcuts = remapped.overrides});
     ShortcutSettingsFlow(directory, true, resources);
-    CheckLoaded(directory, {.theme = "ember", .editor = {.text_size = 19, .reading_width = 920}});
+    CheckLoaded(directory, {.theme = "ember", .editor = {.text_size = 19}});
 #if !defined(__EMSCRIPTEN__)
     SettingsSurviveQuit(directory);
     CodeSettingsPersistence(directory.Child("code-settings"));

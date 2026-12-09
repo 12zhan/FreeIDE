@@ -1,0 +1,603 @@
+#include "settings.h"
+
+#include <algorithm>
+#include <charconv>
+#include <ranges>
+#include <stdexcept>
+
+#include <nlohmann/json.hpp>
+
+#include <huxerui/huxerui.h>
+
+#include "shortcut_settings.h"
+#include "navigation_dialog.h"
+#include "app_resources.h"
+
+using namespace huxerui;
+
+namespace l10n = app::strings;
+
+namespace folio {
+namespace {
+
+constexpr auto settings_file = "settings.cfg";
+constexpr auto staged_settings_file = "settings.cfg.tmp";
+constexpr std::string_view shortcut_prefix = "shortcut.";
+
+constexpr std::size_t max_syntax_size = 256 * 1024;
+constexpr std::size_t max_syntax_count = 24;
+
+bool IsRuleName(std::string_view text) {
+  return !text.empty() && text.size() <= 64 && std::ranges::all_of(text, [](char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+  });
+}
+
+std::string LowerAscii(std::string_view text) {
+  std::string lower(text);
+  for (char& ch : lower) {
+    if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+  }
+  return lower;
+}
+
+std::shared_ptr<const InstalledSyntax> ParseSyntax(std::string_view text) {
+  if (text.size() > max_syntax_size) throw std::invalid_argument("A grammar may contain up to 256 KiB");
+  const auto json = nlohmann::json::parse(text);
+  const auto name = json.at("name").get<std::string>();
+  if (!IsRuleName(name) || name == "text") throw std::invalid_argument("Use a lowercase syntax name other than text");
+  std::vector<std::string> suffixes;
+  if (json.contains("fileSuffix")) suffixes.push_back(json.at("fileSuffix").get<std::string>());
+  if (json.contains("fileSuffixes")) {
+    auto values = json.at("fileSuffixes").get<std::vector<std::string>>();
+    suffixes.insert(suffixes.end(), values.begin(), values.end());
+  }
+  if (suffixes.empty() || suffixes.size() > 32) throw std::invalid_argument("Specify 1 to 32 file suffixes, for example .demo");
+  for (auto& suffix : suffixes) {
+    suffix = LowerAscii(suffix);
+    if (!suffix.starts_with('.') || !IsRuleName(std::string_view(suffix).substr(1))) {
+      throw std::invalid_argument("Use a simple suffix such as .demo");
+    }
+  }
+  const auto grammar = json.dump();
+  auto highlight = CompileSyntaxHighlighter(grammar, name);
+  return std::make_shared<const InstalledSyntax>(InstalledSyntax{name, std::move(suffixes), grammar, std::move(highlight)});
+}
+
+void ReadChoice(std::string_view entry, std::span<const int> choices, int& value) {
+  if (entry.empty()) {
+    return;
+  }
+  int parsed = 0;
+  const auto end = entry.data() + entry.size();
+  const auto result = std::from_chars(entry.data(), end, parsed);
+  if (result.ec == std::errc{} && result.ptr == end && std::ranges::find(choices, parsed) != choices.end()) {
+    value = parsed;
+  }
+}
+
+FolioSettings LoadSettings(const std::optional<File>& directory) {
+  FolioSettings settings;
+  if (!directory) {
+    return settings;
+  }
+  auto content = directory->Child(settings_file).ReadString();
+  if (!content.Succeeded() && content.Error().code == IoErrorCode::NotFound) {
+    content = directory->Child("appearance.cfg").ReadString();
+  }
+  if (!content.Succeeded()) {
+    return settings;
+  }
+  const auto themes = ThemePresets();
+  auto lines = std::string_view(content.Value());
+  while (!lines.empty()) {
+    const auto newline = lines.find('\n');
+    auto line = lines.substr(0, newline);
+    lines = newline == lines.npos ? std::string_view{} : lines.substr(newline + 1);
+    if (line.ends_with('\r')) {
+      line.remove_suffix(1);
+    }
+    const auto separator = line.find('=');
+    if (separator == line.npos) {
+      continue;
+    }
+    const auto key = line.substr(0, separator);
+    const auto value = line.substr(separator + 1);
+    if (key == "theme" && (value == system_theme || std::ranges::find(themes, value, &ThemePreset::id) != themes.end())) {
+      settings.theme = value;
+    } else if (key == "ui_font_percent") {
+      int percent = 0;
+      const auto end = value.data() + value.size();
+      const auto parsed = std::from_chars(value.data(), end, percent);
+      if (parsed.ec == std::errc{} && parsed.ptr == end && percent >= ui_font_percent_min &&
+          percent <= ui_font_percent_max && (percent - ui_font_percent_min) % ui_font_percent_step == 0) {
+        settings.ui_font_percent = percent;
+      }
+    } else if (key == "text_size") {
+      ReadChoice(value, editor_text_sizes, settings.editor.text_size);
+    } else if (key == "code_font" && value.size() <= 128) {
+      settings.editor.code_font = value;
+    } else if (key == "use_system_code_font") {
+      settings.editor.use_system_code_font = value == "1";
+    } else if (key == "syntax_rule" && value.size() <= max_syntax_size &&
+               settings.editor.syntax_rules.size() < max_syntax_count) {
+      settings.editor.syntax_rules.emplace_back(value);
+    } else if (key.starts_with(shortcut_prefix) && key.size() > shortcut_prefix.size()) {
+      if (auto shortcuts = ParseShortcutKeys(value)) {
+        settings.shortcuts[std::string(key.substr(shortcut_prefix.size()))] = std::move(*shortcuts);
+      }
+    }
+  }
+  ReconcileShortcutOverrides(settings.shortcuts);
+  return settings;
+}
+
+std::string SerializeSettings(const FolioSettings& settings) {
+  auto content = "theme=" + settings.theme + "\ntext_size=" + std::to_string(settings.editor.text_size) + "\n";
+  if (settings.ui_font_percent != 100) content += "ui_font_percent=" + std::to_string(settings.ui_font_percent) + "\n";
+  if (!settings.editor.code_font.empty()) content += "code_font=" + settings.editor.code_font + "\n";
+  if (settings.editor.use_system_code_font) content += "use_system_code_font=1\n";
+  for (const auto& rule : settings.editor.syntax_rules) content += "syntax_rule=" + rule + "\n";
+  for (const auto& [id, keys] : settings.shortcuts) {
+    content += shortcut_prefix;
+    content += id + "=" + SerializeShortcutKeys(keys) + "\n";
+  }
+  return content;
+}
+
+#if defined(__EMSCRIPTEN__)
+Task<void> SaveSettings(File directory, State<FolioSettings> value, State<bool> writing, State<bool> failed) {
+  const auto file = directory.Child(settings_file);
+  const auto staged = directory.Child(staged_settings_file);
+  // Web filesystem persistence requires asynchronous operations. Coalesce edits behind the current write.
+  while (true) {
+    const auto snapshot = value.Get();
+    const bool saved = (co_await directory.CreateDirectoriesAsync()) &&
+        (co_await staged.WriteStringAsync(SerializeSettings(snapshot))) && (co_await staged.MoveToAsync(file, true));
+    if (!saved) {
+      (void)co_await staged.DeleteAsync();
+    }
+    failed = !saved;
+    if (!saved || snapshot == value.Get()) {
+      writing = false;
+      co_return;
+    }
+  }
+}
+#else
+bool SaveSettings(const File& directory, const FolioSettings& settings) {
+  const auto staged = directory.Child(staged_settings_file);
+  // Commit this small application-owned file before the event returns so an immediate quit can reload it.
+  if (directory.CreateDirectories() && staged.WriteString(SerializeSettings(settings)) &&
+      staged.MoveTo(directory.Child(settings_file), true)) {
+    return true;
+  }
+  (void)staged.Delete();
+  return false;
+}
+#endif
+
+View Choice(View content, const ThemeSpec& theme, StringVariant label, std::string id,
+            bool selected, std::function<void()> select) {
+  const auto& colors = theme.colors;
+  return std::move(content).OnClick(std::move(select)).Key(id).With(
+      Background(selected ? colors.primary_container : colors.surface_container),
+      Border{selected ? colors.primary : colors.outline, 1.0F}, CornerRadius(theme.shapes.medium),
+      Focusable{}, PointerCursor(PointerCursorKind::Hand), theme.interactions.indication,
+      Semantics{.role = SemanticRole::RadioButton, .label = std::move(label), .identifier = std::move(id),
+                .checked = selected ? SemanticCheckedState::Checked : SemanticCheckedState::Unchecked,
+                .descendants = SemanticDescendantPolicy::Exclude});
+}
+
+View PreviewMark(Color color, float width, float height) {
+  return Row{}.With(Frame{.width = width, .height = height}, Background(color), CornerRadius(height / 2.0F));
+}
+
+View ChoiceMark(const ThemeSpec& theme, bool selected) {
+  const auto color = selected ? theme.colors.primary : theme.colors.on_surface_variant;
+  return Row {selected ? PreviewMark(color, 6.0F, 6.0F) : View{}}.With(
+      Frame{.width = 14.0F, .height = 14.0F}, MainAlign(MainAxisAlignment::Center),
+      CrossAlign(CrossAxisAlignment::Center), Border{color, 1.0F}, CornerRadius(7.0F));
+}
+
+View ThemePreview(const ThemePreset& preset) {
+  const auto& colors = preset.colors;
+  auto toolbar = Row {
+    PreviewMark(colors.primary, 4.0F, 4.0F),
+    PreviewMark(colors.outline, 12.0F, 3.0F),
+    Spacer().With(Grow()),
+    PreviewMark(colors.primary, 8.0F, 3.0F),
+  }.With(Frame{.height = 13.0F}, Padding(EdgeInsets::Symmetric(5.0F, 0.0F)), Spacing(3.0F),
+         CrossAlign(CrossAxisAlignment::Center), Background(colors.surface_container));
+  auto sidebar = Column {
+    PreviewMark(colors.primary, 10.0F, 2.0F),
+    PreviewMark(colors.outline, 17.0F, 3.0F),
+    PreviewMark(colors.outline, 13.0F, 3.0F),
+  }.With(Frame{.width = 27.0F}, Padding(EdgeInsets{.top = 7.0F, .left = 5.0F}), Spacing(4.0F),
+         Background(colors.surface_container_low));
+  auto document = Column {
+    Text("Aa").Style(TextStyle{Font::System(16.0F).WithWeight(FontWeight::SemiBold), colors.on_surface}),
+    PreviewMark(colors.on_surface_variant, 35.0F, 2.0F),
+    Row {PreviewMark(colors.primary, 9.0F, 2.0F)}.With(
+        Frame{.height = 8.0F}, Padding(EdgeInsets{.left = 3.0F}), CrossAlign(CrossAxisAlignment::Center),
+        Background(colors.surface_container_highest), CornerRadius(2.0F)),
+  }.With(Padding(EdgeInsets::Symmetric(6.0F, 4.0F)), Spacing(3.0F),
+         Background(colors.surface), CornerRadius(3.0F));
+  auto canvas = Column {document}.With(
+      Grow(), Padding(EdgeInsets{.top = 5.0F, .right = 6.0F, .left = 6.0F}),
+      Background(colors.background), CrossAlign(CrossAxisAlignment::Stretch));
+  return Column {
+    toolbar,
+    Row {sidebar, canvas}.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)),
+  }.With(Frame{.height = 67.0F}, CrossAlign(CrossAxisAlignment::Stretch), ClipChildren(),
+         Border{colors.outline, 1.0F}, CornerRadius(5.0F));
+}
+
+Text SettingsLabel(StringVariant label, const ThemeSpec& theme, FontWeight weight = FontWeight::Medium) {
+  return Text(std::move(label), TextRole::Label).Style(TextStyle{
+      Font::FromFamily(theme.typography.family, theme.typography.label_large).WithWeight(weight),
+      theme.colors.on_surface});
+}
+
+View SectionLabel(StringVariant title, const ThemeSpec& theme) {
+  return SettingsLabel(title, theme, FontWeight::SemiBold).With(
+      Semantics{.role = SemanticRole::Heading, .heading_level = 2});
+}
+
+View ThemeGroup(ThemeBrightness brightness, bool compact, const ThemeSpec& theme,
+                std::string_view active, const std::function<void(std::string_view)>& select) {
+  Views rows;
+  Views cards;
+  const std::size_t columns = compact ? 2 : 4;
+  std::size_t count = 0;
+  for (const auto& preset : ThemePresets()) {
+    if (preset.brightness != brightness) {
+      continue;
+    }
+    const bool selected = active == preset.id;
+    auto content = Column {
+      ThemePreview(preset),
+      Row {
+        SettingsLabel(std::string(preset.name), theme).With(Grow()),
+        ChoiceMark(theme, selected),
+      }.With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Center)),
+    }.With(Padding(7.0F), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
+    cards.Add(Choice(std::move(content), theme, std::string(preset.name), "theme-" + std::string(preset.id),
+                     selected, [select, id = preset.id] { select(id); }).With(Grow()));
+    if (++count % columns == 0) {
+      rows.Add(Row {std::exchange(cards, Views{})}.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+    }
+  }
+  if (count % columns != 0) {
+    rows.Add(Row {std::move(cards)}.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+  }
+  return Column {
+    Text(brightness == ThemeBrightness::Dark ? l10n::dark : l10n::light, TextRole::Label)
+        .With(Foreground(theme.colors.on_surface_variant)),
+    Column {std::move(rows)}.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+  }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+View OptionRow(const ThemeSpec& theme, const std::array<int, 3>& values, const std::array<std::string, 3>& labels,
+               const char* id, std::string_view group, int active, const std::function<void(int)>& select) {
+  Views options;
+  for (std::size_t i = 0; i < labels.size(); ++i) {
+    const int value = values[i];
+    const bool selected = value == active;
+    auto content = Row {
+      SettingsLabel(labels[i], theme),
+    }.With(Frame{.min_height = 44.0F}, MainAlign(MainAxisAlignment::Center), CrossAlign(CrossAxisAlignment::Center));
+    auto label = std::string(group) + ", " + labels[i];
+    options.Add(Choice(std::move(content), theme, std::move(label), id + std::to_string(i),
+                       selected, [select, value] { select(value); }).With(Grow()));
+  }
+  return Row {std::move(options)}.With(Spacing(7.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+View AppearancePage(const ThemeSpec& theme, bool compact, const std::string& active, const ThemePreset& system_preset,
+                    const std::shared_ptr<SettingsStore>& store) {
+  const bool follows_system = active == system_theme;
+  const auto select_theme = [store](std::string_view id) {
+    auto next = store->Get();
+    next.theme = id;
+    store->Set(std::move(next));
+  };
+  return Column {
+    Choice(Row {
+      SettingsLabel(l10n::follow_system, theme).With(Grow()),
+      Text(std::string(system_preset.name), TextRole::Label).With(Foreground(theme.colors.on_surface_variant)),
+      ChoiceMark(theme, follows_system),
+    }.With(Frame{.min_height = 46.0F}, Padding(EdgeInsets::Symmetric(11.0F, 5.0F)), Spacing(8.0F),
+           CrossAlign(CrossAxisAlignment::Center)),
+        theme, l10n::follow_system, "theme-system", follows_system, [select_theme] { select_theme(system_theme); }),
+    ThemeGroup(ThemeBrightness::Light, compact, theme, active, select_theme),
+    ThemeGroup(ThemeBrightness::Dark, compact, theme, active, select_theme),
+  }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+[[huxerui::composable]]
+View CodeSettings(const ThemeSpec& theme, const EditorSettings& editor, std::shared_ptr<SettingsStore> store) {
+  const auto font = UseState(TextEditingValue::FromText(editor.code_font));
+  const auto save_font = [store, font](std::string name, bool use_system = false) {
+    const auto first = name.find_first_not_of(" \t");
+    name = first == name.npos ? "" : name.substr(first, name.find_last_not_of(" \t") - first + 1);
+    auto next = store->Get();
+    next.editor.code_font = name;
+    next.editor.use_system_code_font = use_system;
+    store->Set(std::move(next));
+    font = TextEditingValue::FromText(std::move(name));
+  };
+  const bool valid_font = !font->composition && font->text.size() <= 128 &&
+      std::ranges::none_of(font->text, [](unsigned char c) { return c < 32; });
+  const auto preview_family = CodeFontFamily(editor);
+  return Column {
+    SectionLabel(l10n::code_font, theme),
+    TextField(font).Label(l10n::code_font_family).Variant(TextFieldVariant::Outlined)
+        .Placeholder(l10n::code_font_bundled)
+        .OnChanged([font](const TextEditingValue& next) { font = next; }),
+    Flow {
+      Button(l10n::apply).OnClick([save_font, font] { save_font(font->text); }).With(Enabled(valid_font)),
+      Button(l10n::code_font_bundled).OnClick([save_font] { save_font({}); })
+          .With(Enabled(editor.use_system_code_font || !editor.code_font.empty())),
+      Button(l10n::code_font_reset).OnClick([save_font] { save_font({}, true); })
+          .With(Enabled(!editor.use_system_code_font)),
+    }.With(Spacing(6.0F)),
+    Text("if (i != 0) return i >= 1;  0O 1l").Style(TextStyle{
+        Font::FromFamily(preview_family, static_cast<float>(editor.text_size)), theme.colors.on_surface}),
+
+  }.With(Spacing(9.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+[[huxerui::composable]]
+View SyntaxPage(const ThemeSpec& theme, std::shared_ptr<SettingsStore> store) {
+  static constexpr std::string_view example = R"grammar({
+  "name": "demo",
+  "fileSuffixes": [".demo"],
+  "states": {"default": [
+    {"pattern": "\\b(let|print)\\b", "style": "keyword"},
+    {"pattern": "#[^\\r\\n]*", "style": "comment"}
+  ]}
+})grammar";
+  const auto grammar = UseState(TextEditingValue{});
+  const auto status = UseState(std::string{});
+  const auto busy = UseState(false);
+  const auto picker = UseService<FilePicker>();
+  const auto tasks = UseTaskScope();
+  const auto installed_message = UseString(l10n::syntax_installed);
+  const auto install = [store, status, installed_message](std::string_view json) {
+    auto error = store->InstallSyntax(json);
+    status = error.empty() ? installed_message : std::move(error);
+  };
+  Views rules;
+  for (const auto& rule : store->Syntaxes()) {
+    std::string suffixes;
+    for (const auto& suffix : rule->suffixes) {
+      if (!suffixes.empty()) suffixes += ", ";
+      suffixes += suffix;
+    }
+    rules.Add(Row {
+      Column {SettingsLabel(rule->name, theme), Text(std::move(suffixes), TextRole::Label)}.With(Grow()),
+      Button(l10n::syntax_edit).OnClick([grammar, rule] { grammar = TextEditingValue::FromText(rule->json); }),
+      Button(l10n::syntax_remove).OnClick([store, rule, status] {
+        store->RemoveSyntax(rule->name);
+        status = std::string{};
+      }),
+    }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)).Key(rule->name));
+  }
+  return Column {
+    SectionLabel(l10n::syntax_rules, theme),
+    Text(l10n::syntax_rules_hint, TextRole::Label).With(Foreground(theme.colors.on_surface_variant)),
+    Column {std::move(rules)}.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+    TextField(grammar).Label(l10n::syntax_json).Variant(TextFieldVariant::Outlined)
+        .LineLimits(TextFieldLineLimits::MultiLine(4, 10))
+        .OnChanged([grammar](const TextEditingValue& next) { grammar = next; }),
+    Flow {
+      Button(l10n::syntax_install).OnClick([install, grammar] { install(grammar->text); })
+          .With(Enabled(!busy.Get() && !grammar->text.empty() && !grammar->composition)),
+      Button(l10n::syntax_template).OnClick([grammar] { grammar = TextEditingValue::FromText(std::string(example)); }),
+      Button(l10n::syntax_import).OnClick([tasks, picker, busy, status, install] {
+        busy = true;
+        tasks.Launch([picker, busy, status, install]() -> Task<void> {
+          try {
+            FilePickerFilter filter{.name = "SweetLine JSON", .extensions = {"json"},
+                                    .content_types = {"application/json", "text/plain"}};
+            if (const auto file = co_await picker->OpenFileAsync(std::move(filter))) {
+              const auto source = co_await file->ReadStringAsync();
+              if (source.Succeeded()) install(source.Value());
+              else status = source.Error().message;
+            }
+          } catch (const std::exception& error) {
+            status = std::string(error.what());
+          }
+          busy = false;
+        });
+      }).With(Enabled(picker && picker->CanOpenFiles() && !busy.Get())),
+    }.With(Spacing(6.0F)),
+    status.Get().empty() ? View{} : Text(status.Get(), TextRole::Label)
+        .With(Semantics{.live_region = SemanticLiveRegion::Polite}),
+  }.With(Spacing(9.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+[[huxerui::composable]]
+View EditorPage(const ThemeSpec& theme, const EditorSettings& editor,
+                const std::shared_ptr<SettingsStore>& store) {
+  std::array<std::string, editor_text_sizes.size()> text_sizes;
+  for (std::size_t i = 0; i < text_sizes.size(); ++i) {
+    text_sizes[i] = std::to_string(editor_text_sizes[i]) + " px";
+  }
+  const auto options = Column {
+    SectionLabel(l10n::text_size, theme),
+    OptionRow(theme, editor_text_sizes, text_sizes, "text-size-", UseString(l10n::text_size), editor.text_size,
+              [store](int size) {
+                auto next = store->Get();
+                next.editor.text_size = size;
+                store->Set(std::move(next));
+              }),
+  }.With(Spacing(9.0F), CrossAlign(CrossAxisAlignment::Stretch));
+  return Column {
+    options,
+    CodeSettings(theme, editor, store),
+    Column {
+      SectionLabel(l10n::text_preview, theme),
+      Text(l10n::preview_text).Style(TextStyle{
+          Font::FromFamily(theme.typography.family, static_cast<float>(editor.text_size)), theme.colors.on_surface}),
+    }.With(Padding(14.0F), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch),
+           Background(theme.colors.surface_container), Border{theme.colors.outline, 1.0F},
+           CornerRadius(theme.shapes.medium)),
+  }.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+
+} // namespace
+
+FontFamily CodeFontFamily(const EditorSettings& settings) {
+  if (settings.use_system_code_font) return FontFamily::Monospace();
+  if (!settings.code_font.empty()) return FontFamily::Named(settings.code_font);
+  return FontFamily::FromResources({app::raw::fonts_MapleMono_ttf});
+}
+
+SettingsStore::SettingsStore(std::optional<File> directory)
+    : directory_(std::move(directory)), value_(LoadSettings(directory_)),
+      bindings_(std::make_shared<const ResolvedShortcuts>(ResolveShortcuts(value_->shortcuts))) {
+  std::vector<std::shared_ptr<const InstalledSyntax>> installed;
+  for (const auto& json : value_->editor.syntax_rules) {
+    try {
+      auto grammar = ParseSyntax(json);
+      if (std::ranges::none_of(installed, [&](const auto& rule) { return rule->name == grammar->name; })) {
+        installed.push_back(std::move(grammar));
+      }
+    } catch (const std::exception&) {
+      // Continue loading the other settings if a stored grammar is damaged.
+    }
+  }
+  syntaxes_ = std::move(installed);
+}
+
+std::shared_ptr<const InstalledSyntax> SettingsStore::SyntaxFor(std::string_view filename, std::string_view language) const {
+  const auto lower = LowerAscii(filename);
+  const auto dot = lower.rfind('.');
+  if (dot != lower.npos) {
+    const std::string_view suffix = std::string_view(lower).substr(dot);
+    for (const auto& rule : syntaxes_.Get() | std::views::reverse) {
+      if (std::ranges::find(rule->suffixes, suffix) != rule->suffixes.end()) return rule;
+    }
+    return {};
+  }
+  for (const auto& rule : syntaxes_.Get() | std::views::reverse) {
+    if (rule->name == language) return rule;
+  }
+  return {};
+}
+
+std::string SettingsStore::InstallSyntax(std::string_view json) {
+  std::shared_ptr<const InstalledSyntax> grammar;
+  try {
+    grammar = ParseSyntax(json);
+  } catch (const std::exception& error) {
+    return error.what();
+  }
+  auto installed = syntaxes_.Get();
+  const auto removed = std::erase_if(installed, [&](const auto& rule) { return rule->name == grammar->name; });
+  if (installed.size() >= max_syntax_count && !removed) return "Up to 24 grammars can be installed";
+  installed.push_back(std::move(grammar));
+  auto next = Get();
+  next.editor.syntax_rules.clear();
+  for (const auto& rule : installed) next.editor.syntax_rules.push_back(rule->json);
+  syntaxes_ = std::move(installed);
+  Set(std::move(next));
+  return {};
+}
+
+void SettingsStore::RemoveSyntax(std::string_view name) {
+  auto installed = syntaxes_.Get();
+  if (!std::erase_if(installed, [&](const auto& rule) { return rule->name == name; })) return;
+  auto next = Get();
+  next.editor.syntax_rules.clear();
+  for (const auto& rule : installed) next.editor.syntax_rules.push_back(rule->json);
+  syntaxes_ = std::move(installed);
+  Set(std::move(next));
+}
+
+void SettingsStore::Set(FolioSettings value) {
+  if (value == value_.Get() && !save_failed_.Get()) {
+    return;
+  }
+  if (value.shortcuts != value_->shortcuts) {
+    bindings_ = std::make_shared<const ResolvedShortcuts>(ResolveShortcuts(value.shortcuts));
+  }
+  value_ = std::move(value);
+#if defined(__EMSCRIPTEN__)
+  if (directory_ && !writing_.Get()) {
+    UseApplicationTaskScope().Launch(SaveSettings(*directory_, value_, writing_, save_failed_));
+    writing_ = true;
+  }
+#else
+  if (directory_) {
+    save_failed_ = !SaveSettings(*directory_, value_.Get());
+  }
+#endif
+}
+
+[[huxerui::composable]]
+View SettingsAppearance() {
+  const auto store = UseService<SettingsStore>();
+  const auto& theme = UseTheme();
+  const auto& settings = store->Get();
+  const auto draft_scale = UseState(std::optional<float>{});
+  const float displayed_scale = draft_scale.Get().value_or(static_cast<float>(settings.ui_font_percent));
+  return Column{
+    Row{SectionLabel(l10n::ui_font_scale, theme).With(Grow()),
+        SettingsLabel(std::to_string(static_cast<int>(displayed_scale)) + "%", theme)}
+        .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+    Slider(displayed_scale).Range(ui_font_percent_min, ui_font_percent_max).Step(ui_font_percent_step)
+        .OnChanged([draft_scale](float value) { draft_scale = value; })
+        .OnCommitted([store, draft_scale](float value) {
+          auto next = store->Get();
+          next.ui_font_percent = static_cast<int>(value);
+          store->Set(std::move(next));
+          draft_scale = std::nullopt;
+        })
+        .OnCanceled([draft_scale] { draft_scale = std::nullopt; })
+        .With(Semantics{.label = l10n::ui_font_scale, .identifier = "ui-font-slider"}),
+    Divider(),
+    AppearancePage(theme, UseViewportClass() != ViewportClass::Expanded || settings.ui_font_percent > 115,
+        settings.theme, ResolveTheme(system_theme, UseSystemThemeBrightness()), store),
+  }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+[[huxerui::composable]]
+View SettingsEditor() {
+  const auto store = UseService<SettingsStore>();
+  return EditorPage(UseTheme(), store->Get().editor, store);
+}
+
+[[huxerui::composable]]
+View SettingsSyntax() {
+  return SyntaxPage(UseTheme(), UseService<SettingsStore>());
+}
+
+[[huxerui::composable]]
+View SettingsDialog(DialogContext context, std::vector<NavigationPage> extra_pages, std::string initial_page) {
+  const auto& theme = UseTheme();
+  const auto store = UseService<SettingsStore>();
+  std::vector<NavigationPage> pages{
+    {"appearance-options", l10n::appearance, {l10n::light, l10n::dark, l10n::follow_system, l10n::ui_font_scale, "theme"},
+      [](DialogContext) { return SettingsAppearance(); }},
+    {"editor-options", l10n::editor, {l10n::text_size, l10n::code_font},
+      [](DialogContext) { return SettingsEditor(); }},
+    {"syntax-options", l10n::syntax_rules, {l10n::syntax_import, "SweetLine", "highlight"},
+      [](DialogContext) { return SettingsSyntax(); }},
+  };
+  if (!IsMobilePlatform()) pages.push_back({"keyboard-shortcuts", l10n::keyboard, {"shortcuts", l10n::editor},
+      [](DialogContext) { return KeyboardSettings(); }});
+  for (auto& page : extra_pages) pages.push_back(std::move(page));
+  View footer = Text(l10n::navigation_live_settings, TextRole::Label).With(Foreground(theme.colors.on_surface_variant));
+  if (store->SaveFailed()) {
+    footer = Row{Text(l10n::settings_save_failed).With(Grow(), Foreground(theme.colors.error)),
+        Button(l10n::retry).OnClick([store] { store->Set(store->Get()); })}.With(Spacing(8.0F));
+  }
+  return NavigationDialog(context, l10n::settings, std::move(pages), std::move(initial_page), std::move(footer))
+      .With(Semantics{.label = l10n::settings, .identifier = "settings-dialog"}).Key("settings-dialog");
+}
+
+} // namespace folio

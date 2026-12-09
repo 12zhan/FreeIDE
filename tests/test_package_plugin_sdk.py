@@ -17,7 +17,7 @@ class PackagePluginSdkTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.preview = self.root / "examples/preview"
+        self.preview = self.root
         self.version = "1.2.3"
 
     def write(self, path, data):

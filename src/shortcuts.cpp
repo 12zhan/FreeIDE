@@ -1,84 +1,315 @@
-#include <huxerui/richeditor.h>
+#include "shortcuts.h"
 
+#include <algorithm>
 #include <array>
 
-namespace huxerui::richeditor {
+#include "app_resources.h"
+
+using namespace huxerui;
+
+namespace l10n = app::strings;
+
+namespace folio {
 namespace {
 
-constexpr auto DefaultCombinations(Key key, bool shift = false) {
-  return std::array{
-      KeyCombination{key, {.shift = shift, .meta = true}},
-      KeyCombination{key, {.shift = shift, .control = true}},
-      KeyCombination{key, {.shift = shift, .control = true, .meta = true}},
-  };
+constexpr bool command_platform =
+#if defined(__APPLE__)
+    true;
+#else
+    false;
+#endif
+
+constexpr auto Primary(Key key, bool shift = false) {
+  return std::array{KeyCombination{key, {.shift = shift, .control = !command_platform, .meta = command_platform}}};
 }
 
-constexpr auto undo = DefaultCombinations(Key::Z);
-constexpr auto redo_z = DefaultCombinations(Key::Z, true);
-constexpr std::array redo{
-    redo_z[0], redo_z[1], redo_z[2],
-    KeyCombination{Key::Y, {.control = true}},
-    KeyCombination{Key::Y, {.control = true, .meta = true}},
+constexpr auto new_document = Primary(Key::N);
+constexpr auto open_file = Primary(Key::O);
+constexpr auto save = Primary(Key::S);
+constexpr auto save_as = Primary(Key::S, true);
+constexpr auto toggle_sidebar = Primary(Key::L, true);
+constexpr auto settings = Primary(Key::Comma);
+constexpr auto command_palette = Primary(Key::P, true);
+constexpr std::array find{
+    KeyCombination{Key::F, {.meta = true}},
+    KeyCombination{Key::F, {.control = true}},
+    KeyCombination{Key::F, {.control = true, .meta = true}},
 };
-constexpr auto bold = DefaultCombinations(Key::B);
-constexpr auto italic = DefaultCombinations(Key::I);
-constexpr auto underline = DefaultCombinations(Key::U);
-constexpr auto clear_formatting = DefaultCombinations(Key::Backslash);
-constexpr auto paragraph = DefaultCombinations(Key::Digit0);
-constexpr auto heading_1 = DefaultCombinations(Key::Digit1);
-constexpr auto heading_2 = DefaultCombinations(Key::Digit2);
-constexpr auto heading_3 = DefaultCombinations(Key::Digit3);
-constexpr auto heading_4 = DefaultCombinations(Key::Digit4);
-constexpr auto heading_5 = DefaultCombinations(Key::Digit5);
-constexpr auto heading_6 = DefaultCombinations(Key::Digit6);
-constexpr auto numbered_list = DefaultCombinations(Key::Digit7, true);
-constexpr auto bulleted_list = DefaultCombinations(Key::Digit8, true);
-constexpr auto indent_list = DefaultCombinations(Key::BracketLeft);
-constexpr auto outdent_list = DefaultCombinations(Key::BracketRight);
-constexpr auto insert_table = DefaultCombinations(Key::T, true);
-constexpr auto insert_row = DefaultCombinations(Key::R, true);
-constexpr auto insert_column = DefaultCombinations(Key::Backslash, true);
+#if defined(__EMSCRIPTEN__)
+constexpr std::array<KeyCombination, 0> find_replace{};
+#else
+constexpr auto find_replace = Primary(Key::R);
+#endif
 
-const std::array shortcuts{
-    EditorShortcutDefinition{"editor.undo", "Undo", Undo{}, undo},
-    EditorShortcutDefinition{"editor.redo", "Redo", Redo{}, redo},
-    EditorShortcutDefinition{"editor.bold", "Bold", ToggleMark{Mark::Bold}, bold},
-    EditorShortcutDefinition{"editor.italic", "Italic", ToggleMark{Mark::Italic}, italic},
-    EditorShortcutDefinition{"editor.underline", "Underline", ToggleMark{Mark::Underline}, underline},
-    EditorShortcutDefinition{"editor.strikethrough", "Strikethrough", ToggleMark{Mark::Strike}, {}},
-    EditorShortcutDefinition{"editor.inline-code", "Inline code", ToggleMark{Mark::Code}, {}},
-    EditorShortcutDefinition{"editor.highlight", "Highlight", ToggleMark{Mark::Highlight}, {}},
-    EditorShortcutDefinition{"editor.clear-formatting", "Clear formatting", ClearFormatting{}, clear_formatting},
-    EditorShortcutDefinition{"editor.paragraph", "Paragraph", SetBlockKind{BlockKind::Paragraph}, paragraph},
-    EditorShortcutDefinition{"editor.heading-1", "Heading 1", SetBlockKind{BlockKind::Heading, 1}, heading_1},
-    EditorShortcutDefinition{"editor.heading-2", "Heading 2", SetBlockKind{BlockKind::Heading, 2}, heading_2},
-    EditorShortcutDefinition{"editor.heading-3", "Heading 3", SetBlockKind{BlockKind::Heading, 3}, heading_3},
-    EditorShortcutDefinition{"editor.heading-4", "Heading 4", SetBlockKind{BlockKind::Heading, 4}, heading_4},
-    EditorShortcutDefinition{"editor.heading-5", "Heading 5", SetBlockKind{BlockKind::Heading, 5}, heading_5},
-    EditorShortcutDefinition{"editor.heading-6", "Heading 6", SetBlockKind{BlockKind::Heading, 6}, heading_6},
-    EditorShortcutDefinition{"editor.numbered-list", "Numbered list", ToggleList{ListKind::Ordered}, numbered_list},
-    EditorShortcutDefinition{"editor.bulleted-list", "Bulleted list", ToggleList{ListKind::Unordered}, bulleted_list},
-    EditorShortcutDefinition{"editor.task-list", "Task list", ToggleTaskMarker{}, {}},
-    EditorShortcutDefinition{"editor.task.complete", "Mark task complete", SetTaskChecked{true}, {}},
-    EditorShortcutDefinition{"editor.task.incomplete", "Mark task incomplete", SetTaskChecked{false}, {}},
-    EditorShortcutDefinition{"editor.indent-list", "Increase list indent", IndentList{}, indent_list},
-    EditorShortcutDefinition{"editor.outdent-list", "Decrease list indent", OutdentList{}, outdent_list},
-    EditorShortcutDefinition{"editor.quote", "Block quote", ToggleQuote{}, {}},
-    EditorShortcutDefinition{"editor.code-block", "Code block", SetBlockKind{BlockKind::CodeBlock}, {}},
-    EditorShortcutDefinition{"editor.table.insert", "Insert table", InsertTable{}, insert_table},
-    EditorShortcutDefinition{"editor.table.row-before", "Insert row above", InsertTableRow{TableInsertSide::Before}, {}},
-    EditorShortcutDefinition{"editor.table.row-after", "Insert row below", InsertTableRow{}, insert_row},
-    EditorShortcutDefinition{"editor.table.delete-row", "Delete row", DeleteTableRow{}, {}},
-    EditorShortcutDefinition{"editor.table.column-before", "Insert column before",
-                             InsertTableColumn{TableInsertSide::Before}, {}},
-    EditorShortcutDefinition{"editor.table.column-after", "Insert column after", InsertTableColumn{}, insert_column},
-    EditorShortcutDefinition{"editor.table.delete-column", "Delete column", DeleteTableColumn{}, {}},
-    EditorShortcutDefinition{"editor.table.header", "Header row", ToggleTableHeader{}, {}},
-    EditorShortcutDefinition{"editor.table.delete", "Delete table", DeleteTable{}, {}},
-};
+constexpr std::array punctuation{"Backquote", "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash",
+                                 "Semicolon", "Quote", "Comma", "Period", "Slash"};
+constexpr std::string_view punctuation_labels = "`-=[]\\;',./";
+constexpr std::array functions{"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"};
+constexpr std::string_view letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+constexpr std::string_view digits = "0123456789";
+
+std::string_view KeyName(Key key) {
+  if (key >= Key::A && key <= Key::Z) {
+    return letters.substr(static_cast<int>(key) - static_cast<int>(Key::A), 1);
+  }
+  if (key >= Key::Digit0 && key <= Key::Digit9) {
+    return digits.substr(static_cast<int>(key) - static_cast<int>(Key::Digit0), 1);
+  }
+  if (key >= Key::Backquote && key <= Key::Slash) {
+    return punctuation[static_cast<int>(key) - static_cast<int>(Key::Backquote)];
+  }
+  if (key >= Key::F1 && key <= Key::F12) {
+    return functions[static_cast<int>(key) - static_cast<int>(Key::F1)];
+  }
+  return {};
+}
+
+Key KeyFromName(std::string_view name) {
+  if (name.size() == 1) {
+    const auto letter = letters.find(name.front());
+    if (letter != letters.npos) {
+      return static_cast<Key>(static_cast<int>(Key::A) + letter);
+    }
+    const auto digit = digits.find(name.front());
+    if (digit != digits.npos) {
+      return static_cast<Key>(static_cast<int>(Key::Digit0) + digit);
+    }
+  }
+  if (const auto key = std::ranges::find(punctuation, name); key != punctuation.end()) {
+    return static_cast<Key>(static_cast<int>(Key::Backquote) + (key - punctuation.begin()));
+  }
+  if (const auto key = std::ranges::find(functions, name); key != functions.end()) {
+    return static_cast<Key>(static_cast<int>(Key::F1) + (key - functions.begin()));
+  }
+  return Key::Unknown;
+}
+
+std::string_view UnavailableKey(KeyCombination keys) {
+  if (!(keys.modifiers.control || keys.modifiers.meta) || keys.modifiers.alt) {
+    return "Use Ctrl or Command, with optional Shift.";
+  }
+  if (keys.key == Key::A || keys.key == Key::C || keys.key == Key::V || keys.key == Key::X) {
+    return "This key is reserved for clipboard or selection commands.";
+  }
+  if (KeyName(keys.key).empty()) {
+    return "Use a letter, number, punctuation key, or F1–F12.";
+  }
+  if (command_platform && keys.modifiers.meta && !keys.modifiers.control && !keys.modifiers.shift &&
+      (keys.key == Key::H || keys.key == Key::M || keys.key == Key::Q || keys.key == Key::W)) {
+    return "This shortcut is used by the system.";
+  }
+  return {};
+}
+
+std::optional<KeyCombination> ParseKey(std::string_view value) {
+  KeyModifiers modifiers;
+  while (true) {
+    const auto separator = value.find('+');
+    if (separator == value.npos) {
+      break;
+    }
+    const auto token = value.substr(0, separator);
+    if (token == "Control" && !modifiers.control) {
+      modifiers.control = true;
+    } else if (token == "Meta" && !modifiers.meta) {
+      modifiers.meta = true;
+    } else if (token == "Shift" && !modifiers.shift) {
+      modifiers.shift = true;
+    } else {
+      return std::nullopt;
+    }
+    value.remove_prefix(separator + 1);
+  }
+  const KeyCombination keys{KeyFromName(value), modifiers};
+  return UnavailableKey(keys).empty() ? std::optional{keys} : std::nullopt;
+}
 
 } // namespace
 
-std::span<const EditorShortcutDefinition> DefaultEditorShortcuts() { return shortcuts; }
+std::span<const ShortcutCommand> ShortcutCommands() {
+  static const auto commands = [] {
+    std::vector<ShortcutCommand> entries{
+        {"folio.new", "New document", FolioCommand::NewDocument, new_document, "新建"},
+        {"folio.open", "Open file", FolioCommand::OpenFile, open_file, "打开文件"},
+        {"folio.save", "Save", FolioCommand::Save, save, "保存"},
+        {"folio.save-as", "Save as", FolioCommand::SaveAs, save_as, "另存为"},
+        {"folio.find", "Find in document", FolioCommand::Find, find, "search|查找|搜索"},
+        {"folio.find-replace", "Find and replace", FolioCommand::FindReplace, find_replace, "replace|替换|查找替换"},
+        {"folio.toggle-sidebar", "Toggle file sidebar", FolioCommand::ToggleSidebar, toggle_sidebar},
+        {"folio.settings", "Open settings", FolioCommand::Settings, settings, "preferences|设置"},
+        {"folio.command-palette", "Command palette", FolioCommand::OpenCommandPalette, command_palette},
+    };
+    return entries;
+  }();
+  return commands;
+}
 
-} // namespace huxerui::richeditor
+StringVariant CommandLabel(const ShortcutCommand& command) {
+  struct Label {
+    std::string_view id;
+    StringResource resource;
+  };
+  static const std::array labels{
+      Label{"folio.new", l10n::new_document},
+      Label{"folio.open", l10n::open_file},
+      Label{"folio.save", l10n::save},
+      Label{"folio.save-as", l10n::save_as},
+      Label{"folio.find", l10n::find_in_document},
+      Label{"folio.find-replace", l10n::find_and_replace},
+      Label{"folio.toggle-sidebar", l10n::toggle_sidebar},
+      Label{"folio.settings", l10n::open_settings},
+      Label{"folio.command-palette", l10n::command_palette},
+  };
+  const auto match = std::ranges::find(labels, command.id, &Label::id);
+  return match == labels.end() ? StringVariant{command.label} : StringVariant{match->resource};
+}
+
+std::span<const KeyCombination> EffectiveShortcuts(const ShortcutOverrides& overrides, const ShortcutCommand& command) {
+  const auto entry = overrides.find(command.id);
+  return entry == overrides.end() ? command.defaults : std::span<const KeyCombination>{entry->second};
+}
+
+ShortcutChange PlanShortcutChange(const ShortcutOverrides& current, const ShortcutCommand& target,
+                                  const std::optional<ShortcutKeys>& replacement) {
+  ShortcutChange change{current, {}};
+  const std::string id(target.id);
+  if (replacement) {
+    change.overrides[id] = *replacement;
+  } else {
+    change.overrides.erase(id);
+  }
+  const auto desired = EffectiveShortcuts(change.overrides, target);
+  for (const auto& other : ShortcutCommands()) {
+    if (other.id == target.id) {
+      continue;
+    }
+    const auto before = EffectiveShortcuts(current, other);
+    ShortcutKeys remaining;
+    for (const auto& keys : before) {
+      if (std::ranges::find(desired, keys) != desired.end()) {
+        change.conflicts.push_back({&other, keys});
+      } else {
+        remaining.push_back(keys);
+      }
+    }
+    if (remaining.size() != before.size()) {
+      change.overrides[std::string(other.id)] = std::move(remaining);
+    }
+  }
+  return change;
+}
+
+void ReconcileShortcutOverrides(ShortcutOverrides& overrides) {
+  std::vector<const ShortcutCommand*> customized;
+  for (const auto& command : ShortcutCommands()) {
+    if (overrides.contains(command.id)) {
+      customized.push_back(&command);
+    }
+  }
+  std::vector<std::string_view> conflicted;
+  for (std::size_t i = 0; i < customized.size(); ++i) {
+    const auto first = EffectiveShortcuts(overrides, *customized[i]);
+    for (std::size_t j = i + 1; j < customized.size(); ++j) {
+      const auto second = EffectiveShortcuts(overrides, *customized[j]);
+      if (std::ranges::find_first_of(first, second) != first.end()) {
+        conflicted.push_back(customized[i]->id);
+        conflicted.push_back(customized[j]->id);
+      }
+    }
+  }
+  std::erase_if(overrides, [&](const auto& entry) {
+    return std::ranges::find(conflicted, entry.first) != conflicted.end();
+  });
+  std::erase_if(customized, [&](const ShortcutCommand* command) { return !overrides.contains(command->id); });
+  // A shortcut saved by an earlier version takes precedence over a newly added default.
+  for (const auto* command : customized) {
+    overrides = PlanShortcutChange(overrides, *command, overrides.find(command->id)->second).overrides;
+  }
+}
+
+ResolvedShortcuts ResolveShortcuts(const ShortcutOverrides& overrides) {
+  ResolvedShortcuts resolved;
+  for (const auto& entry : ShortcutCommands()) {
+    for (const auto& keys : EffectiveShortcuts(overrides, entry)) {
+      resolved.window.push_back({keys, entry.command});
+    }
+  }
+  return resolved;
+}
+
+std::optional<ShortcutKeys> ParseShortcutKeys(std::string_view value) {
+  ShortcutKeys keys;
+  if (value == "none") {
+    return keys;
+  }
+  while (true) {
+    const auto separator = value.find(',');
+    const auto key = ParseKey(value.substr(0, separator));
+    if (!key || std::ranges::find(keys, *key) != keys.end()) {
+      return std::nullopt;
+    }
+    keys.push_back(*key);
+    if (separator == value.npos) {
+      return keys;
+    }
+    value.remove_prefix(separator + 1);
+  }
+}
+
+std::string SerializeShortcutKeys(std::span<const KeyCombination> keys) {
+  std::string value;
+  for (const auto& chord : keys) {
+    if (!value.empty()) {
+      value += ',';
+    }
+    if (chord.modifiers.control) {
+      value += "Control+";
+    }
+    if (chord.modifiers.meta) {
+      value += "Meta+";
+    }
+    if (chord.modifiers.shift) {
+      value += "Shift+";
+    }
+    value += KeyName(chord.key);
+  }
+  return value.empty() ? "none" : value;
+}
+
+std::string_view ShortcutRecordingError(KeyCombination keys) {
+  if (keys.modifiers.control && keys.modifiers.meta) {
+    return "Use either Ctrl or Command.";
+  }
+  return UnavailableKey(keys);
+}
+
+std::string ShortcutLabel(KeyCombination keys) {
+  std::string label;
+  if (keys.modifiers.control) {
+    label += "Ctrl + ";
+  }
+  if (keys.modifiers.meta) {
+    label += command_platform ? "⌘ + " : "Meta + ";
+  }
+  if (keys.modifiers.shift) {
+    label += "Shift + ";
+  }
+  if (keys.key >= Key::Backquote && keys.key <= Key::Slash) {
+    label += punctuation_labels[static_cast<int>(keys.key) - static_cast<int>(Key::Backquote)];
+  } else {
+    label += KeyName(keys.key);
+  }
+  return label;
+}
+
+std::string PreferredShortcutLabel(std::span<const KeyCombination> keys) {
+  if (keys.empty()) {
+    return "Unassigned";
+  }
+  const auto preferred = std::ranges::find_if(keys, [](KeyCombination keys) {
+    return keys.modifiers.meta == command_platform && keys.modifiers.control != command_platform;
+  });
+  return ShortcutLabel(preferred == keys.end() ? keys.front() : *preferred);
+}
+
+} // namespace folio

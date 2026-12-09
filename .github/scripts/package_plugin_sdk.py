@@ -7,7 +7,7 @@ import re
 import subprocess
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from package_desktop import PREVIEW_DIR, REPO_ROOT, read_app_version, require_file
+from package_desktop import REPO_ROOT, read_app_version, require_file
 
 
 TARGETS = {
@@ -145,7 +145,7 @@ def main():
     args = parser.parse_args()
 
     version = read_app_version()
-    build_dir, cache = find_host_build(PREVIEW_DIR, args.platform, version)
+    build_dir, cache = find_host_build(REPO_ROOT, args.platform, version)
     _, config = TARGETS[args.platform]
     print(f"Building FreeIDE-plugin-sdk in {build_dir} ({config})", flush=True)
     subprocess.run([cache["CMAKE_COMMAND"], "--build", str(build_dir), "--config", config,

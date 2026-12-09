@@ -12,17 +12,16 @@ import zipfile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PREVIEW_DIR = REPO_ROOT / "examples" / "preview"
-PREVIEW_CMAKE = PREVIEW_DIR / "CMakeLists.txt"
+APP_CMAKE = REPO_ROOT / "CMakeLists.txt"
 
 PLATFORMS = ("linux-x86_64", "windows-x86_64", "macos-arm64")
 
 
 def read_app_version():
-    text = PREVIEW_CMAKE.read_text(encoding="utf-8")
+    text = APP_CMAKE.read_text(encoding="utf-8")
     match = re.search(r"project\(\s*FreeIDE\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)\b", text)
     if not match:
-        raise RuntimeError(f"Could not find FreeIDE VERSION in {PREVIEW_CMAKE}")
+        raise RuntimeError(f"Could not find FreeIDE VERSION in {APP_CMAKE}")
     return match.group(1)
 
 
@@ -42,8 +41,8 @@ def find_single(directory, pattern):
 
 def run_huxerui_package(platform, extra_args=()):
     cmd = ["huxerui", "package", platform, "--config", "release", *extra_args]
-    print(f"+ {' '.join(cmd)} (cwd={PREVIEW_DIR})", flush=True)
-    subprocess.run(cmd, cwd=PREVIEW_DIR, check=True)
+    print(f"+ {' '.join(cmd)} (cwd={REPO_ROOT})", flush=True)
+    subprocess.run(cmd, cwd=REPO_ROOT, check=True)
 
 
 def copy_legal_files(destination_dir):
@@ -72,7 +71,7 @@ def create_zip(source_dir, archive_path, arc_prefix):
 
 
 def package_linux(dist_dir, version):
-    linux_dist = PREVIEW_DIR / "dist" / "linux"
+    linux_dist = REPO_ROOT / "dist" / "linux"
 
     # 1. AppImage
     run_huxerui_package("linux", ["-f", "appimage"])
@@ -83,8 +82,8 @@ def package_linux(dist_dir, version):
 
     # Portable tar.xz from the staged AppDir produced during AppImage packaging
     appdir_candidates = [
-        PREVIEW_DIR / ".huxerui" / "package" / "linux" / "release" / "staging",
-        PREVIEW_DIR / ".huxerui" / "package" / "linux" / "release" / "AppDir",
+        REPO_ROOT / ".huxerui" / "package" / "linux" / "release" / "staging",
+        REPO_ROOT / ".huxerui" / "package" / "linux" / "release" / "AppDir",
     ]
     staging = next((d for d in appdir_candidates if d.is_dir() and (d / "usr" / "bin" / "FreeIDE").is_file()), None)
     if staging is None:
@@ -112,7 +111,7 @@ def package_linux(dist_dir, version):
 
 
 def package_windows(dist_dir, version):
-    win_dist = PREVIEW_DIR / "dist" / "windows"
+    win_dist = REPO_ROOT / "dist" / "windows"
     run_huxerui_package("windows")
 
     # 1. Windows EXE installer (WiX Burn Setup)
@@ -120,7 +119,7 @@ def package_windows(dist_dir, version):
     shutil.copy2(setup_exe, dist_dir / f"FreeIDE-{version}-windows-x86_64-setup.exe")
 
     # 2. Windows portable ZIP
-    staging = PREVIEW_DIR / ".huxerui" / "package" / "windows" / "release" / "staging"
+    staging = REPO_ROOT / ".huxerui" / "package" / "windows" / "release" / "staging"
     if not (staging / "FreeIDE.exe").is_file():
         raise RuntimeError(f"Expected staged Windows portable directory at {staging}")
     copy_legal_files(staging)
@@ -128,7 +127,7 @@ def package_windows(dist_dir, version):
 
 
 def package_macos(dist_dir, version):
-    mac_dist = PREVIEW_DIR / "dist" / "macos"
+    mac_dist = REPO_ROOT / "dist" / "macos"
     run_huxerui_package("macos")
 
     # 1. macOS DMG
@@ -136,7 +135,7 @@ def package_macos(dist_dir, version):
     shutil.copy2(dmg, dist_dir / f"FreeIDE-{version}-macos-arm64.dmg")
 
     # 2. macOS portable tar.xz (.app bundle)
-    staging = PREVIEW_DIR / ".huxerui" / "package" / "macos" / "release" / "staging"
+    staging = REPO_ROOT / ".huxerui" / "package" / "macos" / "release" / "staging"
     app_bundle = staging / "FreeIDE.app"
     if not app_bundle.is_dir():
         raise RuntimeError(f"Expected staged FreeIDE.app at {app_bundle}")

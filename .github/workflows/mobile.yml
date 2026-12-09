@@ -46,7 +46,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Provision JDK 17, Android SDK, and Rust Android target
+      - name: Provision JDK 17 and Android SDK
         run: |
           set -euo pipefail
           test -d "$JAVA_HOME_17_X64"
@@ -58,7 +58,6 @@ jobs:
           yes | sdkmanager --licenses > /dev/null
           set -o pipefail
           sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'ndk;29.0.14206865' 'platform-tools'
-          rustup target add aarch64-linux-android
 
       - uses: mcpp-community/setup-mcpp@v1.0.1
         with:
@@ -72,7 +71,6 @@ jobs:
       - name: Build Android arm64 APK
         run: |
           set -euo pipefail
-          cd examples/preview
           huxerui build android --sdk "$HUXERUI_HOME" --abi arm64-v8a --config release
 
       - name: Stage and optionally sign Android APK
@@ -84,8 +82,8 @@ jobs:
           IS_RELEASE: ${{ inputs.release }}
         run: |
           set -euo pipefail
-          version=$(python3 -c "import re; from pathlib import Path; print(re.search(r'project\(\s*FreeIDE\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)', Path('examples/preview/CMakeLists.txt').read_text()).group(1))")
-          mapfile -d '' -t apks < <(find examples/preview/platform/android/app/build/outputs/apk/release -type f -iname '*.apk' -print0)
+          version=$(python3 -c "import re; from pathlib import Path; print(re.search(r'project\(\s*FreeIDE\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)', Path('CMakeLists.txt').read_text()).group(1))")
+          mapfile -d '' -t apks < <(find platform/android/app/build/outputs/apk/release -type f -iname '*.apk' -print0)
           if (( ${#apks[@]} != 1 )) || [[ ! -s "${apks[0]:-}" ]]; then
             echo 'Expected one nonempty Android release APK' >&2
             exit 1
@@ -164,10 +162,9 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Verify Xcode and install Rust iOS targets
+      - name: Verify Xcode
         run: |
           xcodebuild -version
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
       - uses: mcpp-community/setup-mcpp@v1.0.1
         with:
@@ -179,16 +176,15 @@ jobs:
         run: bash .github/scripts/setup_huxerui.sh ios
 
       - name: Prepare iOS shell and build with HuxerUI CLI
-        working-directory: examples/preview
         run: huxerui build ios --sdk "$HUXERUI_HOME" --abi arm64 --config release
 
       - name: Build unsigned iOS arm64 device app and package IPA
         run: |
           set -euo pipefail
-          version=$(python3 -c "import re; from pathlib import Path; print(re.search(r'project\(\s*FreeIDE\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)', Path('examples/preview/CMakeLists.txt').read_text()).group(1))")
+          version=$(python3 -c "import re; from pathlib import Path; print(re.search(r'project\(\s*FreeIDE\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)', Path('CMakeLists.txt').read_text()).group(1))")
           derived="$RUNNER_TEMP/FreeIDEDerivedData"
           xcodebuild \
-            -project examples/preview/platform/ios/FreeIDE.xcodeproj \
+            -project platform/ios/FreeIDE.xcodeproj \
             -scheme FreeIDE \
             -configuration Release \
             -sdk iphoneos \

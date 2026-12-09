@@ -72,7 +72,7 @@ Package the generated directory with `python3 plugin-sdk/pack_fpk.py PACKAGE_DIR
 
 ## Files and sidebar
 
-The sidebar shows the app-owned **Workspace**, mounted directories under **External locations**, and **Recently opened** files and folders. Resize or hide the sidebar on desktop. On compact hosts, **Show sidebar** opens the drawer and the file name in the header opens the tab switcher.
+The sidebar shows mounted directories under **External locations**, and **Recently opened** files and folders. Resize or hide the sidebar on desktop. On compact hosts, **Show sidebar** opens the drawer and the file name in the header opens the tab switcher.
 
 **Open file…** opens UTF-8 text directly, including `.txt` and files with unrecognized extensions. Syntax highlighting is optional. On Windows, opening a local non-text file from the file picker, file tree, or an editor drop shows the system's **Open with** dialog. **Open folder…** mounts an external directory and requests write access on platforms that support it, so you can create files and folders from the sidebar. Use **Open folder read-only…** to browse without granting write access. **Remove from external locations** unmounts a folder, and **Recently opened** can reopen a file or remount a folder.
 

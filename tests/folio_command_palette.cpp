@@ -12,6 +12,7 @@
 #include "../src/drop_copy.h"
 #include "../src/drop_feedback.h"
 #include "../src/file_open.h"
+#include "../src/source_save.h"
 #include "../src/web_url.h"
 #include "../src/workbench.h"
 #include "../src/workspace_store.h"
@@ -195,6 +196,31 @@ void WebUrls() {
   for (const std::string_view source : {"attachments/photo.png", "//example.test/photo.png", "https:///photo.png",
                                         "https:photo.png", "ftp://example.test/photo.png", "https://example.test/%xx"}) {
     Check(!folio::ParseWebUrl(source), "Only valid absolute HTTP and HTTPS URLs can open in the browser");
+  }
+}
+
+void SourceFileSaving(const File& directory) {
+  Check(directory.CreateDirectories(), "Create source save fixture");
+  const auto file = directory.Child("run.sh");
+  const std::string original = "#!/bin/sh\nprintf '原文'\n";
+  const std::string updated = "#!/bin/sh\nprintf '修改'\n";
+  Check(file.WriteString(original), "Write source save fixture");
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+  const auto path = std::filesystem::path(file.Path());
+  const auto permissions = std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+      std::filesystem::perms::owner_exec;
+  std::filesystem::permissions(path, permissions);
+#endif
+  Check(folio::CommitSourceFile(file, original, updated).Succeeded() && file.ReadString().Value() == updated,
+        "Saving source preserves UTF-8 bytes");
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+  Check(std::filesystem::status(path).permissions() == permissions, "Saving retains executable and access bits");
+#endif
+  Check(file.WriteString("external edit"), "Simulate an external source edit");
+  Check(!folio::CommitSourceFile(file, updated, original).Succeeded() && file.ReadString().Value() == "external edit",
+        "A conflicting external edit is never overwritten");
+  for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(directory.Path()))) {
+    Check(!entry.path().filename().string().starts_with(".freeide-"), "Saving cleans staging files after conflicts");
   }
 }
 
@@ -717,6 +743,7 @@ int main(int argc, char** argv) {
     DesktopDropTargets();
     DesktopDropCopies(directory.Child("desktop-drop"));
     FileOpenRouting(directory.Child("file-open"));
+    SourceFileSaving(directory.Child("source-save"));
     {
       const Application storage([] { return View{}; }, {
           .application_hooks = {[&](ApplicationContext&) { WorkspaceStorage(directory.Child("store")); }},

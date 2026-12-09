@@ -1,4 +1,5 @@
 #include "workbench.h"
+#include "source_save.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2361,34 +2362,6 @@ void WorkbenchActions::ChooseOriginalFolder(Save request, std::shared_ptr<const 
   });
 }
 
-IoResult<void> CommitSourceFile(const File& target, const std::string& expected, const std::string& text) {
-  const auto parent = target.Parent();
-  if (!parent) return IoResult<void>::Failure({IoErrorCode::Unsupported, "The file has no parent directory"});
-
-  const auto staged = parent->Child(UniqueName(".freeide-") + ".tmp");
-  auto output = staged.OpenRandomAccess(FileAccessMode::WriteOnly, FileOpenMode::CreateNew);
-  if (!output.Succeeded()) return IoResult<void>::Failure(output.Error());
-  const auto written = text.empty() ? IoResult<void>::Success() : output.Value().WriteAt(0, std::as_bytes(std::span(text)));
-  const auto closed = output.Value().Close();
-  if (!written.Succeeded() || !closed.Succeeded()) {
-    (void)staged.Delete();
-    return written.Succeeded() ? closed : written;
-  }
-  const auto current = target.ReadBytes();
-  if (!current.Succeeded()) {
-    (void)staged.Delete();
-    return IoResult<void>::Failure(current.Error());
-  }
-  if (!std::ranges::equal(current.Value(), std::as_bytes(std::span(expected)))) {
-    (void)staged.Delete();
-    return IoResult<void>::Failure({IoErrorCode::AlreadyExists, "The original file changed outside " FREEIDE_APP_NAME});
-  }
-  if (!staged.MoveTo(target, true)) {
-    (void)staged.Delete();
-    return IoResult<void>::Failure({IoErrorCode::Io, "Could not commit " + target.Name()});
-  }
-  return IoResult<void>::Success();
-}
 
 Task<void> WorkbenchActions::WriteOriginalFile(Save request, std::shared_ptr<const SavedDocument> original,
                                               Target target, std::string text) const {

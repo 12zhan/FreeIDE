@@ -103,7 +103,7 @@ def collect_releases(repository, releases, directory):
 def render_site(repository, base_url, releases, output, fingerprint):
     source = Path(__file__).resolve().parents[2]
     shutil.copy2(source / "website" / "style.css", output / "style.css")
-    shutil.copy2(source / "examples" / "preview" / "platform" / "web" / "favicon.svg", output / "icon.svg")
+    shutil.copy2(source / "platform" / "web" / "favicon.svg", output / "icon.svg")
     shutil.copy2(source / "LICENSE", output / "LICENSE")
     shutil.copy2(source / "THIRD_PARTY_NOTICES", output / "THIRD_PARTY_NOTICES")
 

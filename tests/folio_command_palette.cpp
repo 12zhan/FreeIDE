@@ -9,15 +9,12 @@
 #include <stdexcept>
 #include <thread>
 
-#include "../examples/preview/src/attachments.h"
-#include "../examples/preview/src/document_library.h"
-#include "../examples/preview/src/drop_copy.h"
-#include "../examples/preview/src/drop_feedback.h"
-#include "../examples/preview/src/file_open.h"
-#include "../examples/preview/src/web_url.h"
-#include "../examples/preview/src/workbench.h"
-#include "../examples/preview/src/workspace_store.h"
-#include "../src/editor_clipboard.h"
+#include "../src/drop_copy.h"
+#include "../src/drop_feedback.h"
+#include "../src/file_open.h"
+#include "../src/web_url.h"
+#include "../src/workbench.h"
+#include "../src/workspace_store.h"
 #include "folio_test_resources.h"
 
 using namespace huxerui;
@@ -148,15 +145,14 @@ void FileOpenRouting(const File& root) {
   const auto unknown = root.Child("config.custom");
   const auto empty = root.Child("empty.txt");
   const auto json = root.Child("settings.json");
-  const auto rich = root.Child("article.json");
-  const auto markdown = root.Child("README.MD");
+  const auto markdown = root.Child("README.md");
   const auto malformed_json = root.Child("draft.json");
   const auto pdf = root.Child("sample.PDF");
   const auto binary = root.Child("sample.unknown");
-  const auto rich_text = folio::Codec(folio::DocumentFormat::Json).Export(huxerui::richeditor::RichDocument{});
-  Check(rich_text.text && plain.WriteString("hello\n") && unknown.WriteString("key=value\n") && empty.WriteString("") &&
-            json.WriteString("{\"version\":1,\"blocks\":[],\"editor\":true}") && rich.WriteString(*rich_text.text) &&
-            markdown.WriteString("# Source \r\n\r\n<div>no conversion</div>\r\n") &&
+  constexpr std::string_view markdown_text = "# 标题\r\n\r\n**Literal Markdown** and [a link](notes.md)\r\n";
+  constexpr std::string_view json_text = "{\r\n  \"version\": 1,\r\n  \"blocks\": [],\r\n  \"name\": \"示例\"\r\n}\r\n";
+  Check(plain.WriteString("hello\n") && unknown.WriteString("key=value\n") && empty.WriteString("") &&
+            json.WriteString(json_text) && markdown.WriteString(markdown_text) &&
             malformed_json.WriteString("{\n") && pdf.WriteString("%PDF-1.7\n") &&
             binary.WriteBytes(Bytes{std::byte{0x41}, std::byte{0x00}, std::byte{0x42}}),
         "Write file-opening fixtures");
@@ -165,11 +161,17 @@ void FileOpenRouting(const File& root) {
   const Application app([] { return View{}; }, {.application_hooks = {[&](ApplicationContext&) {
     UseApplicationTaskScope().Launch([&]() -> Task<void> {
       try {
-        for (const auto& text : {plain, unknown, empty, json, rich, markdown, malformed_json}) {
+        for (const auto& text : {plain, unknown, empty, malformed_json}) {
           const auto result = co_await folio::ResolveFileOpen({text, FileType::File, false});
-          Check(result.Succeeded() && result.Value() && result.Value()->format == folio::DocumentFormat::Source &&
-                    result.Value()->Text() == text.ReadString().Value(), "Open ordinary text without a highlighting rule");
+          Check(result.Succeeded() && result.Value() && *result.Value() == text.ReadString().Value(),
+                "Open plain, unknown, empty and malformed JSON files as text");
         }
+        const auto markdown_result = co_await folio::ResolveFileOpen({markdown, FileType::File, false});
+        Check(markdown_result.Succeeded() && markdown_result.Value() && *markdown_result.Value() == markdown_text,
+              "Open Markdown as plain text with literal markup and original line endings");
+        const auto json_result = co_await folio::ResolveFileOpen({json, FileType::File, false});
+        Check(json_result.Succeeded() && json_result.Value() && *json_result.Value() == json_text,
+              "Open JSON as plain text with original whitespace and Unicode");
         for (const auto& external : {pdf, binary}) {
           const auto result = co_await folio::ResolveFileOpen({external, FileType::File, false});
           Check(result.Succeeded() && !result.Value(), "Route non-text files to the system");
@@ -194,107 +196,6 @@ void WebUrls() {
                                         "https:photo.png", "ftp://example.test/photo.png", "https://example.test/%xx"}) {
     Check(!folio::ParseWebUrl(source), "Only valid absolute HTTP and HTTPS URLs can open in the browser");
   }
-  const auto remote = folio::Codec(folio::DocumentFormat::Markdown).Import("![Photo](HtTpS://example.test/photo.png)");
-  const auto local = folio::Codec(folio::DocumentFormat::Markdown).Import("![Photo](attachments/photo.png)");
-  Check(remote.document && !folio::HasLocalAttachments(*remote.document) &&
-            local.document && folio::HasLocalAttachments(*local.document),
-        "Attachment discovery uses the same HTTP and HTTPS policy as browser links");
-}
-
-void ClipboardAttachmentFlow(const File& directory) {
-  using namespace huxerui::richeditor;
-  const auto source = directory.Child("source");
-  const auto target = directory.Child("target");
-  const auto destination = directory.Child("saved");
-  const auto photo_bytes = Bytes{std::byte{0x89}, std::byte{0x50}, std::byte{0x4e}, std::byte{0x47}};
-  const auto original_attachment = source.Child("attachments").Child("photo.png");
-  Check(original_attachment.Parent()->CreateDirectories() && original_attachment.WriteBytes(photo_bytes),
-        "Write clipboard attachment fixture");
-  const auto document = RichDocument::Create({
-      Block(BlockData{.kind = BlockKind::Image, .image = ImageBlockData{"attachments/photo.png", "Photo", ""}}),
-      Block(BlockData{.text = "\xef\xbf\xbc", .inline_objects = {{0,
-          InlineImage({"attachments/photo.png", "Inline photo", ""})}}}),
-  });
-  auto result = std::make_shared<std::string>();
-  const auto transfer = [=]() -> Task<void> {
-    try {
-      using huxerui::richeditor::detail::ClipboardAttachmentReferences;
-      using huxerui::richeditor::detail::RebaseClipboardFragment;
-      const auto from = folio::ClipboardAttachmentsFor({}, {folio::FileSource(source, FileType::Directory, false)});
-      const auto to = folio::ClipboardAttachmentsFor(target, {});
-      const auto references = ClipboardAttachmentReferences(document);
-      auto small = co_await from->read(references, photo_bytes.size() - 1);
-      Check(!small.Succeeded() && small.Error().code == IoErrorCode::TooLarge, "Enforce the attachment budget");
-      auto read = co_await from->read(references, photo_bytes.size());
-      Check(read.Succeeded() && read.Value().size() == 1 && read.Value().at("attachments/photo.png") == photo_bytes,
-            "Copy one attachment shared by a block image and an inline image from the source grant");
-      Check(co_await original_attachment.DeleteAsync(), "Remove the original before pasting");
-      auto invalid = co_await to->stage({{"../photo.png", photo_bytes}});
-      Check(!invalid.Succeeded(), "Reject invalid clipboard attachment references");
-      {
-        auto discarded = co_await to->stage(read.Value());
-        Check(discarded.Succeeded() && target.Child("attachments").ListChildren().Value().size() == 1,
-              "Stage bytes before inserting a fragment");
-      }
-      Check(target.Child("attachments").ListChildren().Value().empty(), "Clean up attachments after an abandoned paste");
-      auto pasted = co_await to->stage(std::move(read.Value()));
-      Check(pasted.Succeeded(), "Stage the data independently of the source file");
-      const auto fragment = RebaseClipboardFragment({document}, pasted.Value().DestinationReferences());
-      Check(fragment.has_value(), "Apply staged references to the clipboard fragment");
-      const auto& content = fragment->content;
-      const auto& reference = content.Blocks().front().Data().image->source;
-      Check(reference.starts_with("attachments/paste-") &&
-                content.Blocks()[1].Data().inline_objects.front().data.attachments.front().source == reference,
-            "Rebase block and inline attachments to the same collision-safe destination");
-      pasted.Value().Commit();
-      const auto encoded = folio::Codec(folio::DocumentFormat::Json).Export(content);
-      auto saved = co_await folio::WriteLibraryPackage(destination, *encoded.text, target, {}, content);
-      const auto name = reference.substr(std::string_view("attachments/").size());
-      Check(saved.Succeeded() && destination.Child("attachments").Child(name).ReadBytes().Value() == photo_bytes,
-            "Saving a document writes its pasted attachments with relative references");
-      *result = "passed";
-    } catch (const std::exception& error) {
-      *result = error.what();
-    }
-  };
-  const Application app([]() -> View { return {}; }, {
-      .application_hooks = {[transfer](ApplicationContext&) {
-        UseApplicationTaskScope().Launch(transfer);
-      }},
-  });
-  UiTest ui(app);
-  WaitForFixture(ui, [&] { return !result->empty(); });
-  Check(*result == "passed", result->c_str());
-}
-
-void DocumentLinks() {
-  using namespace folio;
-  const auto link = ParseDocumentLink("../%E6%8C%87%E5%8D%97/Deploy%20%231.md#%E5%AE%89%E8%A3%85-1");
-  const std::vector<std::string> source{"notes", "Index.md"};
-  Check(link && link->anchor == "安装-1" &&
-            ResolveDocumentLinkPath(source, *link) == std::vector<std::string>{"指南", "Deploy #1.md"},
-        "Relative links decode each URL component exactly once");
-  Check(!ResolveDocumentLinkPath(std::span(source).last(1), *link), "A link cannot walk above its source folder");
-  for (const std::string_view target : {"//example.test/Notes.md", "/Notes.md", "file:Notes.md",
-                                       "x%2FNotes.md", "%5cNotes.md", "Notes.md?mode=read", "Notes.md#%FF",
-                                       "Image.png", "#"}) {
-    Check(!ParseDocumentLink(target), "Unsupported or malformed targets are not document links");
-  }
-  const auto document = Codec(DocumentFormat::Markdown).Import(
-      "# **安装**！ Guide\n\n> ## 安装 Guide\n\n# 安装 Guide-1\n\n# 安装 Guide\n").document;
-  Check(document.has_value(), "The anchor fixture imports with strict Markdown");
-  const auto headings = DocumentHeadings(*document);
-  Check(headings.size() == 4 && headings[0].anchor == "安装-guide" && headings[1].anchor == "安装-guide-1" &&
-            headings[2].anchor == "安装-guide-1-1" && headings[3].anchor == "安装-guide-2",
-        "Anchors use visible text, include nested headings, and avoid collisions");
-  const auto linked = Codec(DocumentFormat::Markdown).Import(
-      "[Local](#安装) and [Deploy](<../指南/Deploy%20Guide.md#安装-1>)").document;
-  Check(linked.has_value(), "Markdown imports both kinds of document link");
-  for (const auto format : {DocumentFormat::Markdown, DocumentFormat::Json}) {
-    const auto& codec = Codec(format);
-    const auto saved = codec.Export(*linked);
-    Check(saved.text && codec.Import(*saved.text).document == linked, "Both codecs preserve link targets exactly");
-  }
 }
 
 void WorkspaceStorage(const File& directory) {
@@ -306,13 +207,13 @@ void WorkspaceStorage(const File& directory) {
           {.id = "first",
            .folders = {{1, "Project", {folder.Path(), true}}},
            .tabs = {{.id = 10, .name = "Outline.md", .location = {folder.Child("Outline.md").Path(), false},
-                     .attachments = {folder.Path(), true}, .folder = 1, .relative = {"Outline.md"}},
+                     .folder = 1, .relative = {"Outline.md"}},
                     {.id = 12, .name = "Notes.md", .folder = 1, .relative = {"Meeting", "Notes.md"}}},
-           .selected = 12, .sidebar_width = 310.0F, .sidebar_visible = false, .showing_outline = true,
+           .selected = 12, .sidebar_width = 310.0F, .sidebar_visible = false,
            .left_panel = "freeide.example.side-panel:counter-left", .right_panel = "freeide.example.side-panel:counter-right",
            .right_panel_width = 250.0F},
           {.id = "second", .folders = {{1, "Shared", {}}},
-           .tabs = {{.id = 16, .name = "article.json", .package = "Shared draft"}}, .selected = 16},
+           .tabs = {{.id = 16, .name = "settings.json", .folder = 1, .relative = {"settings.json"}}}, .selected = 16},
       },
       .recent = {{"recent-project", "Project", {folder.Path(), true}, RecentKind::Folder},
                  {"recent-note", "Outline.md", {folder.Child("Outline.md").Path(), false}}},
@@ -334,18 +235,39 @@ void WorkspaceStorage(const File& directory) {
   auto text = file.ReadString().Value();
   auto legacy = nlohmann::json::parse(text);
   legacy.erase("recent");
-  legacy["windows"][0]["tabs"][0].erase("reading_position");
   Check(file.WriteString(legacy.dump()), "Write a workspace saved before recent locations existed");
   const auto migrated = WorkspaceStore(directory).Get().recent;
   Check(migrated.size() == 1 && migrated.front().kind == RecentKind::Folder && migrated.front().name == "Project",
         "A previously mounted folder is migrated into the recent list");
-  Check(!WorkspaceStore(directory).Get().windows.front().tabs.front().reading_position,
-        "A workspace written before reading positions starts at the document top");
   const auto relative = text.find("\"Meeting\"");
   Check(relative != std::string::npos, "The nested folder path is stored as components");
   text.replace(relative, std::string_view("\"Meeting\"").size(), "\"..\"");
-  Check(file.WriteString(text) && WorkspaceStore(directory).Get().windows.empty(),
-        "A corrupt relative path is rejected");
+  Check(file.WriteString(text), "Write a workspace containing an invalid relative path");
+  const auto sanitized = WorkspaceStore(directory).Get();
+  Check(sanitized.windows.size() == 1 && sanitized.windows.front().tabs.size() == 1 &&
+            sanitized.windows.front().tabs.front().id == 10 && sanitized.windows.front().selected == 10,
+        "An invalid relative path drops only the affected tab and resets the selection");
+  auto old = nlohmann::json::parse(file.ReadString().Value());
+  old["windows"][0]["tabs"] = nlohmann::json::array({
+      {{"id", 20}, {"name", "main.cpp"}, {"location", {{"path", folder.Child("main.cpp").Path()}}}},
+      {{"id", 21}, {"name", "Old note"}, {"library_document", "old-note"}},
+      {{"id", 22}, {"name", "Old package"}, {"package", {{"path", folder.Child("old-package").Path()}}}},
+  });
+  old["windows"][0]["selected"] = 21;
+  old["windows"][0]["showing_outline"] = true;
+  const auto old_contents = old.dump();
+  Check(file.WriteString(old_contents), "Write legacy rich document references");
+  WorkspaceStore source_only(directory);
+  auto clean = source_only.Get();
+  Check(clean.windows.size() == 1 && clean.windows.front().tabs.size() == 1 &&
+            clean.windows.front().tabs.front().id == 20 && clean.windows.front().selected == 20,
+        "Legacy document entries are skipped while source tabs remain available");
+  clean.windows.front().sidebar_visible = true;
+  source_only.Set(clean);
+  const auto backup = directory.Child("workspace.json.legacy").ReadString();
+  Check(!source_only.WriteFailed() && backup.Succeeded() && backup.Value() == old_contents &&
+            WorkspaceStore(directory).Get() == clean,
+        "The original workspace metadata is preserved before migration is written");
   Check(file.WriteString(R"({"version":2,"windows":[{"id":"future"}]})") &&
             WorkspaceStore(directory).Get().windows.empty(),
         "An unknown workspace version starts empty");
@@ -448,271 +370,6 @@ void TapFileTreeAction(UiTest& ui, const UiSemanticQuery& action) {
   ui.TapAt({visible.x + visible.width / 2.0F, visible.y + visible.height / 2.0F});
 }
 
-void LibraryStorageFlow(const File& directory, const char* package_path) {
-  using namespace folio;
-  const auto attachments = directory.Child("source").Child("attachments");
-  const auto source = *attachments.Parent();
-  constexpr std::string_view image = "image bytes";
-  Check(attachments.CreateDirectories() && attachments.Child("sample.png").WriteString(image),
-        "Prepare the document's local attachment");
-  const auto input = Codec(DocumentFormat::Markdown).Import("# Library article\n\n![Sample](attachments/sample.png)");
-  Check(input.document.has_value(), "The source document imports in Strict mode");
-  const auto encoded = Codec(DocumentFormat::Json).Export(*input.document);
-  Check(encoded.text.has_value(), "The managed package uses the JSON codec");
-  const auto root = directory.Child("library");
-  bool written = false;
-  const Application seed([] { return View{}; }, {.application_hooks = {[&](ApplicationContext&) {
-    auto library = std::make_shared<DocumentLibrary>(root);
-    UseApplicationTaskScope().Launch([&, library]() -> Task<void> {
-      const auto package = *library->Package("library-doc");
-      const std::vector sources{FileSource(source, FileType::Directory, false)};
-      const auto result = co_await WriteLibraryPackage(package, *encoded.text, std::nullopt, sources, *input.document);
-      Check(result.Succeeded(), "The first save copies the attachment into the managed package");
-      const LibraryEntry parent{"project", "Project", "", true};
-      const LibraryEntry nested{"archive", "Archive", "project", true};
-      const LibraryEntry reserved{"reserved", "Reserved", "archive", true};
-      const LibraryEntry initial{"library-doc", "Article", "", false};
-      const LibraryEntry moved{"library-doc", "Planning", "archive", false};
-      Check((co_await library->Put(parent)) == LibraryWriteResult::Saved, "The library creates a top-level folder");
-      Check((co_await library->Put(nested)) == LibraryWriteResult::Saved, "The library creates a nested folder");
-      const auto confirmed = library->Subtree(parent.id);
-      Check((co_await library->Put(reserved)) == LibraryWriteResult::Saved, "The library creates a sibling name fixture");
-      Check((co_await library->Remove(confirmed)) == LibraryWriteResult::Changed && library->Find(reserved.id),
-            "Deletion refuses a confirmation that predates an added descendant");
-      Check(!library->CanPlace("project", "archive"), "A folder cannot move into its own descendants");
-      Check((co_await library->Put(initial)) == LibraryWriteResult::Saved &&
-                (co_await library->Put(moved)) == LibraryWriteResult::Saved,
-            "The same document ID can move and be renamed");
-      WorkspaceStore workspace(directory);
-      workspace.Set({.active_window = "workbench", .windows = {{.id = "workbench",
-          .tabs = {{.id = 1, .name = "Article", .library_document = "library-doc"}}, .selected = 1,
-          .library_expanded = {"", "project", "archive"}}}});
-      written = true;
-    });
-  }}});
-  {
-    UiTest ui(seed);
-    WaitForFixture(ui, [&] { return written; });
-  }
-  Check(source.DeleteRecursively(), "The original source and attachment can disappear after import");
-  const auto package = root.Child("documents").Child("library-doc");
-  Check(package.Child("attachments").Child("sample.png").ReadString().Value() == image &&
-            Codec(DocumentFormat::Json).Import(package.Child("article.json").ReadString().Value()).document == input.document,
-        "The original JSON and attachment survive folder moves and renaming");
-  const Application app(App, {.show_debug_overlay = false,
-      .application_hooks = {[&](ApplicationContext& context) { InstallFolioWithWorkspace(context, {}, directory); }},
-      .window_hooks = {InstallWorkbench}});
-  UiTest ui(app, {.viewport = {360, 640}, .resource_provider = std::make_shared<PackageResources>(package_path)});
-  const auto editor = ui.FindSemantics(UiSemanticSelector::Identifier("article-editor"));
-  WaitForFixtureWithMessage(ui, [&] { return editor.Exists() && editor.One().read_only == true; },
-                            "The managed legacy article is read-only");
-  Check(editor.One().value.starts_with("Library article") &&
-             !ui.Find(UiSelector::Key("formatting")).Exists() &&
-             !ui.FindSemantics(UiSemanticSelector::Identifier("toggle-reading-mode")).Exists() &&
-            ui.FindSemantics(UiSemanticSelector::Label("Planning, switch document")).Exists(),
-        "Restart restores the document by ID and resolves its current display name");
-  const auto sidebar = ui.FindSemantics(UiSemanticSelector::Identifier("show-sidebar")).One().bounds;
-  ui.TapAt({sidebar.x + sidebar.width / 2.0F, sidebar.y + sidebar.height / 2.0F});
-  ui.Pump(400ms);
-  Check(ui.FindSemantics(UiSemanticSelector::Label("Workspace")).Exists() &&
-            !ui.FindSemantics(UiSemanticSelector::Label("My Documents")).Exists() &&
-            ui.FindSemantics(UiSemanticSelector::Label("Archive")).Exists() &&
-            ui.FindSemantics(UiSemanticSelector::Label("Planning")).Exists(),
-        "The workspace root directly contains the previously saved folders and documents");
-  TapFileTreeAction(ui, ui.FindSemantics(UiSemanticSelector::Label("Actions for Planning")));
-  ui.Find(UiSelector::Text("Rename…")).Tap();
-  const auto name_field = ui.Find(UiSelector::Key("library-entry-name"));
-  const auto name_semantics = ui.FindSemantics(UiSemanticSelector::Identifier("library-entry-name"));
-  name_field.Tap();
-  name_field.ReplaceText("invalid/name");
-  ui.PressKey(Key::Enter);
-  Check(name_semantics.One().error == "Enter a valid name." && name_semantics.One().focused,
-        "An invalid name keeps the dialog open and shows an inline error");
-  name_field.ReplaceText("Reserved");
-  ui.PressKey(Key::Enter);
-  WaitForFixture(ui, [&] { return name_semantics.One().error.starts_with("A file or folder already uses that name."); });
-  Check(name_semantics.One().value == "Reserved" && name_semantics.One().focused,
-        "A duplicate name keeps the input and keyboard focus");
-  name_field.ReplaceText("Product plan");
-  Send(ui, {{.kind = TextInputCommandKind::UpdateComposition, .text = "jihua"}});
-  ui.PressKey(Key::Enter);
-  Check(name_field.Exists(), "Enter during IME composition keeps the rename dialog open");
-  Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = "计划"}});
-  const auto blocked_staging = root.Child("catalog.json.tmp");
-  Check(blocked_staging.CreateDirectories() && blocked_staging.Child("fixture").WriteString(""),
-        "Block the catalog staging write for the rename fixture");
-  ui.PressKey(Key::Enter);
-  WaitForFixture(ui, [&] { return name_semantics.One().error.starts_with("Could not write the change"); });
-  Check(name_semantics.One().value == "Product plan计划" && name_semantics.One().focused,
-        "A storage write failure retains the attempted name and focus");
-  Check(blocked_staging.DeleteRecursively(), "Allow the catalog staging write to be retried");
-  ui.PressKey(Key::Enter);
-  WaitForFixture(ui, [&] {
-    return !name_field.Exists() && ui.FindSemantics(UiSemanticSelector::Label("Product plan计划")).Exists();
-  });
-  const auto renamed = nlohmann::json::parse(root.Child("catalog.json").ReadString().Value());
-  Check(std::ranges::any_of(renamed.at("entries"), [](const auto& entry) {
-    return entry.at("id") == "library-doc" && entry.at("parent") == "archive" && entry.at("name") == "Product plan计划";
-  }), "Enter persists the committed name on the same document in the same folder");
-  const auto bounds = ui.FindSemantics(UiSemanticSelector::Label("Archive")).One().bounds;
-  const auto viewport = ui.Find(UiSelector::Key("file-tree-viewport")).One().visible_bounds;
-  const auto visible = bounds.Intersection(viewport);
-  const Point touch{visible.x + visible.width / 2.0F, visible.y + visible.height / 2.0F};
-  ui.SendPointer({.type = PointerEventType::Down, .pointer_id = 7, .position = touch,
-                  .device_kind = PointerDeviceKind::Touch, .changed_button = PointerButton::Primary,
-                  .pressed_buttons = PointerButton::Primary});
-  ui.Pump(800ms);
-  ui.SendPointer({.type = PointerEventType::Up, .pointer_id = 7, .position = touch,
-                  .device_kind = PointerDeviceKind::Touch, .changed_button = PointerButton::Primary});
-  ui.Pump();
-  Check(ui.Find(UiSelector::Text("New folder…")).Exists(), "Long pressing a library folder opens its actions on release");
-  Check(ui.Find(UiSelector::Text("Import into this folder…")).Exists(), "Each workspace folder has a targeted import action");
-  ui.Find(UiSelector::Text("New document")).Tap();
-  ui.Pump(400ms);
-#if defined(__APPLE__)
-  ui.PressKey(Key::S, {.meta = true});
-#else
-  ui.PressKey(Key::S, {.control = true});
-#endif
-  WaitForFixture(ui, [&] {
-    const auto record = nlohmann::json::parse(root.Child("catalog.json").ReadString().Value());
-    return std::ranges::any_of(record.at("entries"), [](const auto& entry) {
-      return !entry.at("folder").template get<bool>() && entry.at("id") != "library-doc" && entry.at("parent") == "archive";
-    });
-  });
-}
-
-void LibraryDeleteFlow(const File& directory, const char* package_path) {
-  using namespace folio;
-  using Json = nlohmann::json;
-  const auto library = directory.Child("library");
-  const auto catalog = library.Child("catalog.json");
-  const auto documents = library.Child("documents");
-  const auto external = directory.Child("External.md");
-  const auto managed = documents.Child("article");
-  const auto attachment = managed.Child("attachments").Child("sample.png");
-  const auto orphan = documents.Child("already-deleted");
-  const Json entries = Json::array({
-      {{"id", "project"}, {"name", "Project"}, {"parent", ""}, {"folder", true}},
-      {{"id", "nested"}, {"name", "Nested"}, {"parent", "project"}, {"folder", true}},
-      {{"id", "article"}, {"name", "Article"}, {"parent", "nested"}, {"folder", false}},
-      {{"id", "keep"}, {"name", "Keep"}, {"parent", ""}, {"folder", true}},
-  });
-  const auto encoded = Codec(DocumentFormat::Json).Export(StoreCode("# Managed body", "text"));
-  Check(encoded.text && attachment.Parent()->CreateDirectories() && attachment.WriteString("image bytes") &&
-            managed.Child("article.json").WriteString(*encoded.text) &&
-            orphan.CreateDirectories() && orphan.Child("article.json").WriteString(*encoded.text) &&
-            external.WriteString("# External body") &&
-            catalog.WriteString(Json{{"version", 1}, {"entries", entries}, {"pending_deletions", {"already-deleted"}}}.dump()),
-        "Write the workspace and a pending package cleanup from a previous launch");
-  const WorkspaceLocation external_location{external.Path(), false};
-  bool seed = true;
-  const Application app(App, {.show_debug_overlay = false,
-      .application_hooks = {[&](ApplicationContext& context) {
-        auto store = std::make_shared<WorkspaceStore>(directory);
-        if (std::exchange(seed, false)) {
-          store->Set({.active_window = "workbench", .windows = {{.id = "workbench",
-              .tabs = {{.id = 1, .name = "Article", .library_document = "article"},
-                       {.id = 2, .name = "External.md", .location = external_location},
-                       {.id = 3, .name = "Stale", .library_document = "already-deleted"}},
-              .selected = 1, .library_expanded = {"project", "nested", "keep"}}},
-              .recent = {{"article", "Article", {}, RecentKind::File, "article"},
-                         {"external", "External.md", external_location},
-                         {"stale", "Stale", {}, RecentKind::File, "already-deleted"}}});
-        }
-        InstallFolioWithWorkspace(context, std::move(store), directory);
-      }},
-      .window_hooks = {InstallWorkbench}});
-  const auto options = UiTestOptions{.viewport = {360, 640},
-      .resource_provider = std::make_shared<PackageResources>(package_path)};
-  {
-    UiTest ui(app, options);
-    const auto read_catalog = [&] { return Json::parse(catalog.ReadString().Value()); };
-    const auto read_workspace = [&] { return Json::parse(directory.Child("workspace.json").ReadString().Value()); };
-    const auto by_label = [&](std::string label) { return ui.FindSemantics(UiSemanticSelector::Label(std::move(label))); };
-    const auto tap = [&](const UiSemanticQuery& target) {
-      const auto bounds = target.One().bounds;
-      ui.TapAt({bounds.x + bounds.width / 2, bounds.y + bounds.height / 2});
-    };
-    const auto editor = ui.FindSemantics(UiSemanticSelector::Identifier("article-editor"));
-    WaitForFixture(ui, [&] { return editor.Exists() && !read_catalog().contains("pending_deletions"); });
-    const auto restored = read_workspace();
-    Check(!orphan.Stat().Succeeded() && restored.at("recent").size() == 2 &&
-              restored.at("windows").front().at("tabs").size() == 2,
-          "Restart removes stale deleted tabs and history and finishes queued package cleanup");
-    tap(editor);
-    Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = " Unsaved"}});
-    tap(ui.FindSemantics(UiSemanticSelector::Identifier("show-sidebar")));
-    ui.Pump(400ms);
-    const auto delete_menu = ui.Find(UiSelector::Text("Delete…"));
-    tap(by_label("Actions for External.md"));
-    Check(ui.Find(UiSelector::Text("Remove from recently opened")).Exists() && !delete_menu.Exists(),
-          "External history offers removal without a delete command");
-    ui.PressKey(Key::Escape);
-    const auto confirm = ui.Find(UiSelector::Text("Delete"));
-    const auto article_actions = by_label("Actions for Article").All();
-    Check(article_actions.size() == 2, "The managed article is present in the workspace and recent history");
-    const auto article_bounds = article_actions.front().bounds;
-    ui.TapAt({article_bounds.x + article_bounds.width / 2, article_bounds.y + article_bounds.height / 2});
-    delete_menu.Tap();
-    WaitForFixture(ui, [&] { return confirm.Exists(); });
-    Check(ui.Find(UiSelector::Text("Delete “Article”?")).Exists() &&
-              ui.Find(UiSelector::Text("This permanently deletes the document and its attachments\n\n"
-                                       "Unsaved changes in open documents will also be discarded")).Exists(),
-          "A single document confirmation names the document and warns about its attachment and unsaved changes");
-    ui.PressKey(Key::Escape);
-    WaitForFixture(ui, [&] { return !confirm.Exists(); });
-    const auto open_delete = [&] {
-      tap(by_label("Actions for Project"));
-      delete_menu.Tap();
-      WaitForFixture(ui, [&] { return confirm.Exists(); });
-    };
-    open_delete();
-    const auto cancel = by_label("Cancel");
-    Check(cancel.One().focused, "The destructive dialog initially focuses Cancel");
-    Check(ui.Find(UiSelector::Text("This permanently deletes the folder and its contents, including attachments\n"
-                                   "Documents: 1 · Subfolders: 1\n\n"
-                                   "Unsaved changes in open documents will also be discarded\n• Article")).Exists(),
-          "The confirmation counts descendants and names the document with unsaved changes");
-    ui.PressKey(Key::Enter);
-    WaitForFixture(ui, [&] { return !confirm.Exists(); });
-    Check(read_catalog().at("entries") == entries && attachment.Stat().Succeeded(),
-          "Activating the default Cancel leaves the catalog and attachments intact");
-
-    const auto blocked = library.Child("catalog.json.tmp");
-    Check(blocked.CreateDirectories() && blocked.Child("fixture").WriteString(""), "Block the catalog write");
-    open_delete();
-    confirm.Tap();
-    const auto failure = ui.Find(UiSelector::Text("Could not delete"));
-    WaitForFixture(ui, [&] { return failure.Exists(); });
-    Check(attachment.Stat().Succeeded() && read_workspace().at("windows").front().at("tabs").size() == 2 &&
-              read_catalog().at("entries") == entries,
-          "A failed catalog write keeps the original file, workspace entry and tab");
-    ui.Find(UiSelector::Text("Close")).Tap();
-    WaitForFixture(ui, [&] { return !failure.Exists(); });
-    Check(blocked.DeleteRecursively(), "Allow the catalog write to be retried");
-
-    open_delete();
-    confirm.Tap();
-    WaitForFixture(ui, [&] { return !managed.Stat().Succeeded() && !read_catalog().contains("pending_deletions"); });
-    const auto saved = read_workspace();
-    const auto& window = saved.at("windows").front();
-    const auto& recent = saved.at("recent");
-    Check(read_catalog().at("entries") == Json::array({entries.back()}) && external.Stat().Succeeded(),
-          "Confirming removes the subtree and its attachment while keeping unrelated entries and external files");
-    Check(window.at("tabs").size() == 1 && window.at("selected") == 2 &&
-              window.at("library_expanded") == Json::array({"keep"}) &&
-              recent.size() == 1 && recent.front().at("id") == "external",
-          "The workspace clears deleted tabs, history and expansion state and selects the surviving tab");
-  }
-  {
-    UiTest ui(app, options);
-    const auto editor = ui.FindSemantics(UiSemanticSelector::Identifier("article-editor"));
-    WaitForFixture(ui, [&] { return editor.Exists(); });
-    Check(editor.One().value == "# External body", "Restart opens the surviving tab");
-  }
-}
-
 void ExternalHistoryFlow(const File& directory, const char* package_path) {
   using namespace folio;
   const auto project = directory.Child("Project");
@@ -755,15 +412,16 @@ void ExternalHistoryFlow(const File& directory, const char* package_path) {
     }
     tap(ui, ui.FindSemantics(UiSemanticSelector::Identifier("show-sidebar")).One());
     ui.Pump(400ms);
-    const auto locations = by_label("External locations");
-    Check(!locations.Exists() && by_label("Project").Count() == 1,
+    const auto mounted_project = ui.Find(UiSelector::Key("folder-1"));
+    const auto recent_project = ui.Find(UiSelector::Key("folder"));
+    Check(recent_project.Exists() && !mounted_project.Exists(),
           "Previously mounted folders start in history and remain unmounted");
     if (!first_launch) {
       Check(!by_label("Notes.md").Exists(), "An explicitly removed recent entry stays removed on restart");
       continue;
     }
     by_label("Project").PerformSemanticAction({SemanticActionKind::Activate, {}});
-    WaitForFixtureWithMessage(ui, [&] { return locations.Exists() && by_label("Project").Count() >= 2; },
+    WaitForFixtureWithMessage(ui, [&] { return mounted_project.Exists(); },
                               "Activating a recent folder remounts it under External locations");
     TapFileTreeAction(ui, by_label("Actions for Project"));
     ui.Find(UiSelector::Text("New folder…")).Tap();
@@ -788,8 +446,8 @@ void ExternalHistoryFlow(const File& directory, const char* package_path) {
     ui.Pump(400ms);
     TapFileTreeAction(ui, by_label("Actions for Project"));
     ui.Find(UiSelector::Text("Remove from external locations")).Tap();
-    WaitForFixtureWithMessage(ui, [&] { return !locations.Exists(); }, "Unmounting hides external locations");
-    Check(by_label("Project").Count() == 1, "Unmounting the folder preserves its recent entry");
+    WaitForFixtureWithMessage(ui, [&] { return !mounted_project.Exists(); }, "Unmounting hides the mounted folder");
+    Check(recent_project.Exists(), "Unmounting the folder preserves its recent entry");
     tap(ui, by_label("Actions for Notes.md").One());
     ui.Find(UiSelector::Text("Remove from recently opened")).Tap();
     WaitForFixture(ui, [&] { return !by_label("Notes.md").Exists(); });
@@ -802,32 +460,22 @@ void ExternalHistoryFlow(const File& directory, const char* package_path) {
 void FileTreeHorizontalScroll(const File& directory, const char* package_path) {
   using namespace folio;
   const std::string filename = "a-long-file-name-at-the-end-of-the-expanded-directory-tree.cpp";
-  bool written = false;
-  const Application setup([] { return View{}; }, {.application_hooks = {[&](ApplicationContext&) {
-    auto library = std::make_shared<DocumentLibrary>(directory.Child("library"));
-    UseApplicationTaskScope().Launch([&, library]() -> Task<void> {
-      std::vector<std::string> expanded;
-      std::string parent;
-      for (int depth = 0; depth < 12; ++depth) {
-        const auto id = "level-" + std::to_string(depth);
-        Check((co_await library->Put({id, id, parent, true})) == LibraryWriteResult::Saved,
-              "Save a deeply nested folder");
-        expanded.push_back(id);
-        parent = id;
-      }
-      Check((co_await library->Put({"nested-source", filename, parent, false})) == LibraryWriteResult::Saved,
-            "Save the deep file entry");
-      WorkspaceStore store(directory);
-      store.Set({.active_window = "deep-tree", .windows = {{.id = "deep-tree", .library_expanded = expanded}}});
-      written = true;
-    });
-  }}});
-  {
-    UiTest ui(setup);
-    WaitForFixtureWithMessage(ui, [&] { return written; }, "The deep tree fixture is saved");
+  constexpr std::string_view contents = "int nested = 42;\n";
+  const auto project = directory.Child("Deep project");
+  std::vector<std::string> levels;
+  auto nested = project;
+  for (int depth = 0; depth < 12; ++depth) {
+    levels.push_back("level-" + std::to_string(depth));
+    nested = nested.Child(levels.back());
   }
+  Check(nested.CreateDirectories() && nested.Child(filename).WriteString(contents), "Create the deep source tree");
   const Application app(App, {.show_debug_overlay = false,
-      .application_hooks = {[&](ApplicationContext& context) { InstallFolioWithWorkspace(context, {}, directory); }},
+      .application_hooks = {[&](ApplicationContext& context) {
+        auto store = std::make_shared<WorkspaceStore>(std::nullopt);
+        store->Set({.active_window = "deep-tree", .windows = {{.id = "deep-tree"}},
+                    .recent = {{"deep-project", project.Name(), {project.Path(), true}, RecentKind::Folder}}});
+        InstallFolioWithWorkspace(context, std::move(store));
+      }},
       .window_hooks = {InstallWorkbench}});
   const auto tree_key = UiSelector::Key("file-tree-viewport");
   for (const auto size : {Size{360, 940}, Size{880, 820}}) {
@@ -838,8 +486,21 @@ void FileTreeHorizontalScroll(const File& directory, const char* package_path) {
       sidebar.PerformSemanticAction({SemanticActionKind::Activate, {}});
     }
     ui.Pump(400ms);
+    const auto project_row = ui.FindSemantics(UiSemanticSelector::Label(project.Name()));
+    WaitForFixture(ui, [&] { return project_row.Exists(); });
+    project_row.PerformSemanticAction({SemanticActionKind::Activate, {}});
+    const auto tree_item = [&](const std::string& label) {
+      return ui.FindSemantics(UiSemanticSelector::AllOf(UiSemanticSelector::Role(SemanticRole::TreeItem),
+                                                        UiSemanticSelector::Label(label)));
+    };
+    for (const auto& level : levels) {
+      const auto row = tree_item(level);
+      WaitForFixture(ui, [&] { return row.Exists(); });
+      row.PerformSemanticAction({SemanticActionKind::Expand, {}});
+    }
+    const auto leaf = tree_item(filename);
+    WaitForFixture(ui, [&] { return leaf.Exists(); });
     const auto bounds = viewport.One().visible_bounds;
-    const auto leaf = viewport.Find(UiSelector::Key("library-nested-source"));
     const auto before = leaf.One().bounds;
     const auto right = bounds.x + bounds.width;
     Check(before.x + before.width > right, "The deep row extends horizontally beyond the sidebar");
@@ -861,22 +522,13 @@ void FileTreeHorizontalScroll(const File& directory, const char* package_path) {
       const Point center{button.x + button.width / 2.0F, button.y + button.height / 2.0F};
       Check(bounds.Contains(center), "The deep file's action button scrolls into the sidebar");
       ui.TapAt(center);
-      Check(ui.Find(UiSelector::Text("Rename…")).Exists(), "The horizontal viewport forwards taps to scrolled rows");
+      Check(ui.Find(UiSelector::Text("Open file")).Exists(), "The horizontal viewport forwards taps to scrolled rows");
+      ui.PressKey(Key::Escape);
     }
   }
 }
 
 void SourceEditorFlow(const char* package_path) {
-  const auto& codec = folio::Codec(folio::DocumentFormat::Source);
-  Check(folio::FormatOf("sample.CPP") == folio::DocumentFormat::Source &&
-            folio::SourceLanguageFor("sample.CPP") == "cpp", "C++ files are recognized regardless of case");
-  const auto snapshot = folio::StoreCode("  // 示例\r\n\treturn 0;\r\n", "cpp");
-  const auto json = folio::Codec(folio::DocumentFormat::Json).Export(snapshot);
-  Check(json.text.has_value(), "Source tabs can be saved in the workspace");
-  const auto reopened = folio::Codec(folio::DocumentFormat::Json).Import(*json.text);
-  Check(reopened.document == snapshot && codec.Export(*reopened.document).text == "  // 示例\n\treturn 0;\n",
-        "Reopening a source tab preserves indentation, Unicode, and the final newline");
-
   const Application app(App, {.show_debug_overlay = false, .application_hooks = {folio::InstallFolio},
                               .window_hooks = {folio::InstallWorkbench}});
   UiTest ui(app, {.viewport = {880, 640}, .resource_provider = std::make_shared<PackageResources>(package_path)});
@@ -898,9 +550,9 @@ void SourceEditorFlow(const char* package_path) {
   ui.Pump();
   Check(article.One().value.empty(), "Undo retains the source editor's editing history");
   ui.Find(UiSelector::Key("file-menu")).Tap();
-  Check(!ui.Find(UiSelector::Text("New rich document")).Exists() && !ui.Find(UiSelector::Text("Load sample")).Exists(),
-        "The file menu offers source creation and a code sample");
-  ui.Find(UiSelector::Text("Load code sample")).Tap();
+  const auto sample = ui.Find(UiSelector::Text("Load code sample"));
+  Check(sample.Exists(), "The file menu offers a code sample");
+  sample.Tap();
   WaitForFixture(ui, [&] {
     return ui.FindSemantics(UiSemanticSelector::Identifier("article-editor")).One().value.find("int main()") !=
         std::string::npos;
@@ -1054,185 +706,17 @@ void PaletteFlow(const char* package_path) {
   wait_for_close();
 }
 
-void ReadingPositionFlow(const File& directory, const char* package_path) {
-  using namespace folio;
-  const auto package = directory.Child("Legacy");
-  const auto first = package.Child("article.md");
-  const auto fixture = [](std::string_view name) {
-    std::string text;
-    for (int i = 0; i < 100; ++i) {
-      if (i % 10 == 0) {
-        text += "## Section " + std::to_string(i) + "\n\n";
-      }
-      text += std::string(name) + " 段落 " + std::to_string(i) + "\n\n";
-    }
-    return text;
-  };
-  const std::string first_body = fixture("First");
-  Check(package.CreateDirectories() && first.WriteString(first_body),
-        "Write long documents for reading position restoration");
-  bool seed = true;
-  const Application app(App, {.show_debug_overlay = false,
-      .application_hooks = {[&](ApplicationContext& context) {
-        auto store = std::make_shared<WorkspaceStore>(directory);
-        if (std::exchange(seed, false)) {
-          store->Set({.active_window = "reading", .windows = {{.id = "reading",
-              .tabs = {{.id = 1, .name = first.Name(), .location = {first.Path(), false},
-                        .attachments = {package.Path(), false}}},
-              .selected = 1, .sidebar_visible = false, .showing_outline = true}},
-              .recent = {{"legacy", package.Name(), {package.Path(), false}, RecentKind::Package}}});
-        }
-        InstallFolioWithWorkspace(context, std::move(store), directory);
-      }},
-      .window_hooks = {InstallWorkbench}});
-
-  const auto options = UiTestOptions{.viewport = {420, 640},
-      .resource_provider = std::make_shared<PackageResources>(package_path)};
-  const auto reading = [&](std::size_t tab) -> std::optional<ReadingPosition> {
-    const auto json = nlohmann::json::parse(directory.Child("workspace.json").ReadString().Value());
-    const auto& position = json["windows"][0]["tabs"][tab]["reading_position"];
-    return position.is_object() ? std::optional(ReadingPosition{position["block_index"].get<std::uint64_t>(),
-        position["text_fingerprint"].get<std::uint64_t>()}) : std::nullopt;
-  };
-  const auto wait_for_saved_position = [](UiTest& ui, const std::function<bool()>& saved) {
-    // Auto-save starts after the frame that captures the new reading position.
-    ui.PumpUntil(saved, {.timeout = 2s, .step = 32ms});
-  };
-  const auto article_for = [](UiTest& ui) {
-    return ui.FindSemantics(UiSemanticSelector::Identifier("article-editor"));
-  };
-  const auto scroll_for = [&](UiTest& ui) { return article_for(ui).Find(UiSemanticSelector::Role(SemanticRole::ScrollView)); };
-  const auto scroll_by = [](UiTest& ui, float delta) {
-    const auto scroller = ui.Find(UiSelector::AllOf(UiSelector::Key("editor"), UiSelector::Enabled(true)));
-    (void)scroller.ScrollBy({0.0F, delta});
-    ui.Pump(32ms);
-  };
-  const auto wait_for_first = [&](UiTest& ui) {
-    const auto restoring = ui.FindSemantics(UiSemanticSelector::Label("Restoring document…"));
-    const auto article = article_for(ui);
-    WaitForFixtureWithMessage(ui, [&] { return article.Exists() && !restoring.Exists(); }, "The reading workspace opens");
-  };
-
-  {
-    UiTest ui(app, options);
-    wait_for_first(ui);
-    const auto article = article_for(ui);
-    WaitForFixtureWithMessage(ui, [&] { return article.One().read_only == true; }, "The legacy package reader is read-only");
-    if (!article.One().value.starts_with("Section 0")) {
-      throw std::runtime_error("Unexpected legacy package start: " + article.One().value.substr(0, 80));
-    }
-    ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
-    ui.Pump();
-    scroll_by(ui, 1300);
-    const auto scroll = scroll_for(ui);
-    const auto first_offset = scroll.One().scroll->offset;
-    Check(first_offset > 800, "The first tab has scrolled into its document");
-    wait_for_saved_position(ui, [&] { return reading(0).has_value(); });
-    Check(!ui.ActiveTextInput(), "Reading and tab switching do not start a text-input session");
-  }
-  const auto saved_first = reading(0);
-  Check(saved_first.has_value(), "The package has a saved reading position");
-  const std::string prefix = "A new paragraph\n\nAnother new paragraph\n\n";
-  Check(first.WriteString(prefix + first_body), "Insert text before the saved position while the app is closed");
-
-  {
-    UiTest ui(app, options);
-    wait_for_first(ui);
-    const auto scroll = scroll_for(ui);
-    WaitForFixtureWithMessage(ui, [&] { return scroll.One().scroll->offset > 800; },
-                              "Reopening restores the active tab near its previous paragraph");
-    wait_for_saved_position(ui, [&] {
-      const auto current = reading(0);
-      return current && current->block_index == saved_first->block_index + 2 &&
-          current->text_fingerprint == saved_first->text_fingerprint;
-    });
-    Check(!ui.ActiveTextInput(), "Restoring a reading position leaves the editor unfocused");
-  }
-}
-
-void ReadingModeFlow(const File& directory, const char* package_path) {
-  using namespace folio;
-  const auto document = directory.Child("Reading.md");
-  Check(directory.CreateDirectories() && document.WriteString("# Title\n\n中文 [link](#title)\n\n- [ ] Task\n"),
-        "Write the reading mode document");
-  bool seed = true;
-  const Application app(App, {.show_debug_overlay = false,
-      .application_hooks = {[&](ApplicationContext& context) {
-        auto store = std::make_shared<WorkspaceStore>(directory);
-        if (std::exchange(seed, false)) {
-          store->Set({.active_window = "mode", .windows = {{.id = "mode",
-              .tabs = {{.id = 1, .name = document.Name(), .location = {document.Path(), false}}},
-              .selected = 1, .sidebar_visible = false}}});
-        }
-        InstallFolioWithWorkspace(context, std::move(store), directory);
-      }},
-      .window_hooks = {InstallWorkbench}});
-  auto options = UiTestOptions{.viewport = {920, 640},
-      .resource_provider = std::make_shared<PackageResources>(package_path)};
-  const auto by_id = [](UiTest& ui, const char* id) { return ui.FindSemantics(UiSemanticSelector::Identifier(id)); };
-  const auto tap_mode = [&](UiTest& ui, PointerDeviceKind device) {
-    const auto bounds = by_id(ui, "toggle-reading-mode").One().bounds;
-    ui.TapAt({bounds.x + bounds.width / 2, bounds.y + bounds.height / 2}, {.device_kind = device});
-  };
-  {
-    UiTest ui(app, options);
-    const auto article = by_id(ui, "article-editor");
-    const auto mode = by_id(ui, "toggle-reading-mode");
-    WaitForFixtureWithMessage(ui, [&] { return article.Exists() && mode.Exists() && mode.One().enabled; },
-                              "The reading mode switch is available");
-    Check(mode.One().state_description == "Editing" && mode.One().label == "Switch to reading mode",
-          "A wide title bar shows the editing icon with an accessible switch action");
-    const auto committed = article.One().value;
-    Check(committed.starts_with("# Title\n\n"), "Markdown opens with its source delimiters");
-    tap_mode(ui, PointerDeviceKind::Mouse);
-    Check(article.One().value == committed,
-          "Reading mode keeps Markdown source read-only");
-    Check(mode.One().state_description == "Reading" && mode.One().label == "Switch to editing mode" &&
-              !ui.Find(UiSelector::Key("formatting")).Exists(),
-          "Reading mode is visible and hides the formatting controls");
-    ui.FindSemantics(UiSemanticSelector::Label("Find in document")).PerformSemanticAction({SemanticActionKind::Activate, {}});
-    const auto query = by_id(ui, "find-query");
-    WaitForFixtureWithMessage(ui, [&] { return query.Exists(); }, "The find bar is shown in reading mode");
-    query.PerformSemanticAction({SemanticActionKind::Focus, {}});
-    Send(ui, {{.kind = TextInputCommandKind::CommitText, .text = "中文"}});
-    const auto next = ui.FindSemantics(UiSemanticSelector::Label("Next match"));
-    WaitForFixtureWithMessage(ui, [&] { return next.Exists() && next.One().enabled; },
-                              "Reading mode finds the committed Chinese text");
-    Check(!by_id(ui, "toggle-replace").Exists() && !by_id(ui, "replace-text").Exists(),
-          "Reading mode keeps search and hides replacement controls");
-    next.PerformSemanticAction({SemanticActionKind::Activate, {}});
-    Check(article.One().value == committed, "Navigating a match does not edit the document");
-  }
-  options.viewport = {420, 640};
-  {
-    UiTest ui(app, options);
-    const auto article = by_id(ui, "article-editor");
-    const auto mode = by_id(ui, "toggle-reading-mode");
-    WaitForFixtureWithMessage(ui, [&] { return article.Exists() && mode.Exists() && mode.One().enabled; },
-                              "The restored reading tab has a mode switch");
-    Check(mode.One().state_description == "Reading" &&
-              !ui.ActiveTextInput(),
-          "Reading mode persists and uses the same icon control in a compact title bar");
-    tap_mode(ui, PointerDeviceKind::Touch);
-    Check(mode.One().state_description == "Editing" && ui.Find(UiSelector::Key("source-editor")).Exists(),
-          "Switching back restores source editing");
-    ui.Find(UiSelector::Key("source-editor")).Tap();
-    Check(ui.ActiveTextInput().has_value(), "A tap on the document starts input in edit mode");
-  }
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
-  const auto directory = File(std::filesystem::temp_directory_path().u8string()).Child(folio::UniqueName("workspace-test-"));
+  const auto directory = File(std::filesystem::temp_directory_path().u8string()).Child(
+      "freeide-workspace-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   try {
     Check(argc == 2, "The Folio resource package path is required");
     WebUrls();
     DesktopDropTargets();
     DesktopDropCopies(directory.Child("desktop-drop"));
     FileOpenRouting(directory.Child("file-open"));
-    DocumentLinks();
-    ClipboardAttachmentFlow(directory.Child("clipboard"));
     {
       const Application storage([] { return View{}; }, {
           .application_hooks = {[&](ApplicationContext&) { WorkspaceStorage(directory.Child("store")); }},
@@ -1240,10 +724,6 @@ int main(int argc, char** argv) {
       UiTest ui(storage);
     }
     WorkspaceRestoreFlow(directory.Child("flow"), argv[1]);
-    ReadingPositionFlow(directory.Child("reading-flow"), argv[1]);
-    ReadingModeFlow(directory.Child("mode-flow"), argv[1]);
-    LibraryStorageFlow(directory.Child("library-flow"), argv[1]);
-    LibraryDeleteFlow(directory.Child("library-delete"), argv[1]);
     ExternalHistoryFlow(directory.Child("external-history"), argv[1]);
     FileTreeHorizontalScroll(directory.Child("deep-tree"), argv[1]);
     SourceEditorFlow(argv[1]);

@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from package_desktop import PREVIEW_DIR, read_app_version, require_file
+from package_desktop import REPO_ROOT, read_app_version, require_file
 from package_plugin_sdk import TARGETS, find_host_build
 
 
@@ -26,14 +26,14 @@ def command(executable, *args, expected_code=0, language="en"):
 
 
 def build_fixtures(directory):
-    host_build, cache = find_host_build(PREVIEW_DIR, PLATFORM, read_app_version())
+    host_build, cache = find_host_build(REPO_ROOT, PLATFORM, read_app_version())
     _, config = TARGETS[PLATFORM]
     cmake = cache["CMAKE_COMMAND"]
     subprocess.run([cmake, "--build", str(host_build), "--config", config, "--target", "FreeIDE-plugin-sdk"], check=True)
 
     sdk = host_build / "plugin-sdk" / "FreeIDE" / config
     build = directory / "plugin-build"
-    example = PREVIEW_DIR / "plugins/side_panel"
+    example = REPO_ROOT / "plugins/side_panel"
     subprocess.run([
         cmake, "-S", str(example), "-B", str(build), "-G", cache["CMAKE_GENERATOR"],
         f"-DCMAKE_BUILD_TYPE={config}", f"-DHuxerUI_DIR={cache['HuxerUI_DIR']}", f"-DFREEIDE_PLUGIN_SDK={sdk}",
@@ -45,7 +45,7 @@ def build_fixtures(directory):
     subprocess.run([cmake, "--build", str(build), "--config", config, "--target", "freeide-side-panel-package"], check=True)
 
     package = build / "packages/freeide-side-panel" / config
-    packer = PREVIEW_DIR / "plugin-sdk/pack_fpk.py"
+    packer = REPO_ROOT / "plugin-sdk/pack_fpk.py"
     manifest_path = require_file(package / "plugin.json")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["id"] == EXAMPLE
@@ -64,7 +64,7 @@ def build_fixtures(directory):
 
 
 def main():
-    staging = PREVIEW_DIR / ".huxerui/package/windows/release/staging"
+    staging = REPO_ROOT / ".huxerui/package/windows/release/staging"
     executable = require_file(staging / "FreeIDE.exe")
     assert "用法" in command(executable, "help", language="zh")
     for guide in ("help", "agent"):
@@ -80,10 +80,6 @@ def main():
 
     with tempfile.TemporaryDirectory() as directory:
         directory = Path(directory)
-        source = directory / "示例.md"
-        source.write_text("# 插件测试\n", encoding="utf-8")
-        assert "插件测试" in command(executable, "convert", str(source), "-")
-
         initial, version, update, update_version = build_fixtures(directory)
         assert EXAMPLE not in command(executable, "plugin", "list")
         command(executable, "plugin", "update", update, "--yes", expected_code=1)

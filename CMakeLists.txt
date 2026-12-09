@@ -8,119 +8,214 @@ if (CMAKE_HOST_APPLE AND (NOT CMAKE_SYSTEM_NAME OR CMAKE_SYSTEM_NAME STREQUAL "D
     set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS deployment target")
 endif ()
 
-project(lib_rich_editor VERSION 0.1.0 LANGUAGES NONE)
+project(FreeIDE VERSION 0.1.0 LANGUAGES NONE)
 
-option(HUXERUI_RICHEDITOR_BUILD_TESTS "Build Lib-RichEditor tests" OFF)
+option(FREEIDE_BUILD_TESTS "Build FreeIDE C++ tests" OFF)
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
 if (HUXERUI_PROJECT_PLAN_ONLY)
     return()
 endif ()
 
-file(GLOB_RECURSE LIBRARY_SOURCE_FILES CONFIGURE_DEPENDS
+if (MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+endif ()
+
+file(GLOB_RECURSE APP_SOURCE_FILES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cxx"
 )
-if (ANDROID)
-    file(GLOB_RECURSE LIBRARY_ANDROID_SOURCE_FILES CONFIGURE_DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/android/src/main/cpp/*.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/android/src/main/cpp/*.cc"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/android/src/main/cpp/*.cxx"
-    )
-    list(APPEND LIBRARY_SOURCE_FILES ${LIBRARY_ANDROID_SOURCE_FILES})
-endif ()
-if (WIN32)
-    file(GLOB_RECURSE LIBRARY_WINDOWS_SOURCE_FILES CONFIGURE_DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows/src/*.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows/src/*.cc"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows/src/*.cxx"
-    )
-    list(APPEND LIBRARY_SOURCE_FILES ${LIBRARY_WINDOWS_SOURCE_FILES})
-endif ()
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    file(GLOB_RECURSE LIBRARY_LINUX_SOURCE_FILES CONFIGURE_DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/linux/src/*.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/linux/src/*.cc"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/linux/src/*.cxx"
-    )
-    list(APPEND LIBRARY_SOURCE_FILES ${LIBRARY_LINUX_SOURCE_FILES})
-endif ()
-if (APPLE AND NOT IOS)
-    file(GLOB_RECURSE LIBRARY_MACOS_SOURCE_FILES CONFIGURE_DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/macos/src/*.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/macos/src/*.cc"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/macos/src/*.cxx"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/macos/src/*.mm"
-    )
-    list(APPEND LIBRARY_SOURCE_FILES ${LIBRARY_MACOS_SOURCE_FILES})
-endif ()
-if (EMSCRIPTEN)
-    file(GLOB_RECURSE LIBRARY_WEB_SOURCE_FILES CONFIGURE_DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/web/src/*.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/web/src/*.cc"
-            "${CMAKE_CURRENT_SOURCE_DIR}/platform/web/src/*.cxx"
-    )
-    list(APPEND LIBRARY_SOURCE_FILES ${LIBRARY_WEB_SOURCE_FILES})
+if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
+    if (APPLE)
+        enable_language(OBJCXX)
+        list(APPEND APP_SOURCE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/browser_apple.mm")
+    endif ()
+    if (WIN32)
+        list(APPEND APP_SOURCE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows/main.cpp")
+    elseif (APPLE AND NOT IOS)
+        list(APPEND APP_SOURCE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/platform/macos/main.cpp")
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        list(APPEND APP_SOURCE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/platform/linux/main.cpp")
+    endif ()
 endif ()
 
-huxerui_add_library(huxerui_richeditor
+huxerui_add_app(${PROJECT_NAME}
         SOURCES
-            ${LIBRARY_SOURCE_FILES}
+            ${APP_SOURCE_FILES}
         RESOURCES
             resources
         RESOURCE_NAMESPACE
-            huxerui_richeditor
+            app
+        ${HUXERUI_APP_RESOURCE_OUTPUT_ARGUMENTS}
+        BUNDLE_NAME
+            "${FREEIDE_APP_NAME}"
+        BUNDLE_IDENTIFIER
+            "com.xiaoa.freeide"
 )
 
-add_library(HuxerUI::RichEditor ALIAS huxerui_richeditor)
+huxerui_configure_project_app(${PROJECT_NAME})
 
-if (HUXERUI_LIBRARY_GRAPH_ONLY)
-    return()
-endif ()
-
-target_include_directories(huxerui_richeditor PUBLIC
-        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-        "$<INSTALL_INTERFACE:include>"
-)
-
-if (POLICY CMP0168)
-    cmake_policy(SET CMP0168 NEW)
-endif ()
 include(FetchContent)
-if (NOT TARGET HuxerUI::Markdown)
-    function(richeditor_add_markdown_parser)
-        set(HUXERUI_MARKDOWN_BUILD_VIEW OFF)
-        FetchContent_Declare(richeditor_markdown
-                GIT_REPOSITORY https://github.com/HuxerUI/Lib-Markdown.git
-                GIT_TAG 247ed949f571c186aeffb1d57db4c4b7407538e0
-        )
-        FetchContent_MakeAvailable(richeditor_markdown)
-    endfunction()
-    richeditor_add_markdown_parser()
+
+function(freeide_resolve_editor_source editor name default_path repository commit output_variable)
+    set(source_option "FOLIO_${editor}_SOURCE_DIR")
+    set(fetch_option "FOLIO_FETCH_${editor}")
+    set(${source_option} "" CACHE PATH "Source checkout of ${name}")
+    set(${fetch_option} "" CACHE BOOL "Fetch FreeIDE's pinned ${name} source")
+
+    # The HuxerUI CLI discovers the mobile library graph in a separate CMake
+    # configure. Environment variables can supply the same choices to both.
+    set(source_dir "${${source_option}}")
+    if (source_dir STREQUAL "")
+        set(source_dir "$ENV{${source_option}}")
+    endif ()
+    set(fetch_source "${${fetch_option}}")
+    if (fetch_source STREQUAL "")
+        set(fetch_source "$ENV{${fetch_option}}")
+    endif ()
+
+    if (source_dir STREQUAL "")
+        if (fetch_source)
+            string(TOLOWER "freeide_${editor}" content_name)
+            # Populate first so the iOS simdutf override can run before
+            # HuxerUI adds the source directory and registers it in the graph.
+            FetchContent_Declare(${content_name}
+                    GIT_REPOSITORY "${repository}"
+                    GIT_TAG "${commit}"
+                    GIT_SUBMODULES "${ARGN}"
+                    GIT_SUBMODULES_RECURSE TRUE
+                    SOURCE_SUBDIR _freeide_source_only
+            )
+            FetchContent_MakeAvailable(${content_name})
+            FetchContent_GetProperties(${content_name} SOURCE_DIR source_dir)
+        else ()
+            set(source_dir "${default_path}")
+        endif ()
+    endif ()
+
+    cmake_path(ABSOLUTE_PATH source_dir BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+    file(REAL_PATH "${source_dir}" source_dir)
+    if (NOT EXISTS "${source_dir}/CMakeLists.txt")
+        set(source_hint "Set ${source_option} to a checkout or enable ${fetch_option}.")
+        if (editor STREQUAL "CODEEDITOR")
+            string(APPEND source_hint " For the in-repository default, initialize submodules recursively.")
+        endif ()
+        message(FATAL_ERROR "${name} source checkout not found at '${source_dir}'. ${source_hint}")
+    endif ()
+    set(${output_variable} "${source_dir}" PARENT_SCOPE)
+endfunction()
+
+freeide_resolve_editor_source(CODEEDITOR Lib-CodeEditor "third_party/Lib-CodeEditor"
+        https://github.com/HuxerUI/Lib-CodeEditor.git 4e67fd0c33a927f49727f22b90b02862ddd7d3ab
+        freeide_codeeditor_source_dir 3dparty/SweetEditor 3dparty/SweetLine)
+if (NOT EXISTS "${freeide_codeeditor_source_dir}/3dparty/SweetEditor/CMakeLists.txt")
+    message(FATAL_ERROR "Lib-CodeEditor at '${freeide_codeeditor_source_dir}' is missing SweetEditor. "
+            "Run git submodule update --init --recursive in the Lib-CodeEditor checkout.")
 endif ()
-if (POLICY CMP0135)
-    cmake_policy(SET CMP0135 NEW)
+
+if (IOS AND NOT HUXERUI_LIBRARY_GRAPH_ONLY AND NOT TARGET SweetEditor3p::Simdutf)
+    # Xcode passes an SDK path such as iPhoneSimulator26.2.sdk. The pinned
+    # SweetEditor compares that path case-sensitively and would pick the device archive.
+    string(TOLOWER "${CMAKE_OSX_SYSROOT}" folio_ios_sdk)
+    set(folio_simdutf_arch "${CMAKE_OSX_ARCHITECTURES}")
+    if (folio_ios_sdk MATCHES "iphonesimulator")
+        set(folio_simdutf_arch "simulator-${folio_simdutf_arch}")
+    endif ()
+    set(folio_simdutf_dir "${freeide_codeeditor_source_dir}/3dparty/SweetEditor/3dparty/simdutf")
+    set(folio_simdutf_archive "${folio_simdutf_dir}/lib/ios/${folio_simdutf_arch}/release/libsimdutf.a")
+    if (NOT EXISTS "${folio_simdutf_archive}")
+        message(FATAL_ERROR "Missing simdutf archive for ${CMAKE_OSX_SYSROOT}: ${folio_simdutf_archive}")
+    endif ()
+    add_library(freeide_ios_simdutf STATIC IMPORTED GLOBAL)
+    set_target_properties(freeide_ios_simdutf PROPERTIES
+            IMPORTED_LOCATION "${folio_simdutf_archive}"
+            INTERFACE_INCLUDE_DIRECTORIES "${folio_simdutf_dir}/include;${folio_simdutf_dir}/include/simdutf")
+    add_library(SweetEditor3p::Simdutf ALIAS freeide_ios_simdutf)
 endif ()
-if (NOT TARGET nlohmann_json::nlohmann_json)
+huxerui_use_library(${PROJECT_NAME}
+        TARGET HuxerUI::CodeEditor
+        PATH "${freeide_codeeditor_source_dir}"
+)
+
+if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
+    # Use the SweetLine source pinned by Lib-CodeEditor.
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+    set(SWEETLINE_BUILD_STATIC ON)
+    set(SWEETLINE_BUILD_SHARED OFF)
+    set(SWEETLINE_BUILD_TESTS OFF)
+    set(SWEETLINE_BUILD_ANDROID_JNI OFF)
+    set(SWEETLINE_BUILD_APPLE_FRAMEWORK OFF)
+    set(SWEETLINE_BUILD_WASM_EMBIND OFF)
+    include("${freeide_codeeditor_source_dir}/cmake/CodeEditorVendor.cmake")
+    codeeditor_add_vendor("${freeide_codeeditor_source_dir}/3dparty/SweetLine" "${CMAKE_BINARY_DIR}/sweetline")
+
     FetchContent_Declare(nlohmann_json
-            URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
-            URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
+        URL https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.12.0
+        URL_HASH SHA256=4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(nlohmann_json)
 endif ()
-target_link_libraries(huxerui_richeditor PRIVATE HuxerUI::Markdown nlohmann_json::nlohmann_json)
-include(cmake/SweetLine.cmake)
-if (TARGET HuxerUI::huxerui_static)
-    target_link_libraries(huxerui_richeditor PUBLIC HuxerUI::huxerui_static)
-else ()
-    target_link_libraries(huxerui_richeditor PUBLIC HuxerUI::huxerui)
-endif ()
-target_compile_features(huxerui_richeditor PUBLIC cxx_std_20)
 
-if (HUXERUI_RICHEDITOR_BUILD_TESTS)
-    if (NOT TARGET HuxerUI::testing AND HuxerUI_DIR)
-        find_package(HuxerUI CONFIG REQUIRED OPTIONAL_COMPONENTS testing)
+# Embed the bundled SweetLine profiles so syntax highlighting works without
+# filesystem access at runtime. Byte arrays avoid compiler string-literal length
+# limits (MSVC C2026) and preserve the profile bytes independently of source encoding.
+set(folio_syntax_include "${CMAKE_CURRENT_BINARY_DIR}/freeide-syntax-include")
+set(profile_data "")
+set(profiles "")
+string(REPEAT "[0-9a-f][0-9a-f]" 16 byte_row)
+foreach (language IN ITEMS "c|C" "cpp|C++" "csharp|C#" "css|CSS" "go|Go" "html|HTML" "java|Java"
+        "javascript|JavaScript" "json|JSON" "kotlin|Kotlin" "python|Python" "rust|Rust" "shell|Shell"
+        "sql|SQL" "swift|Swift" "typescript|TypeScript" "yaml|YAML")
+    string(REPLACE "|" ";" language "${language}")
+    list(GET language 0 id)
+    list(GET language 1 label)
+    set(profile "${id}")
+    if (id STREQUAL "json")
+        set(profile json-sweetline)
     endif ()
+    set(path "${freeide_codeeditor_source_dir}/3dparty/SweetLine/syntaxes/${profile}.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    file(READ "${path}" syntax HEX)
+    string(REGEX REPLACE "(${byte_row})" "\\1\n    " syntax "${syntax}")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "'\\\\x\\1', " syntax "${syntax}")
+    string(APPEND profile_data "constexpr char syntax_${id}[]{\n    ${syntax}'\\0'\n};\n")
+    string(APPEND profiles
+            "    {{\"${id}\", \"${label}\"}, {syntax_${id}, sizeof(syntax_${id}) - 1}},\n")
+endforeach ()
+file(CONFIGURE OUTPUT "${folio_syntax_include}/freeide_syntax_profiles.inc"
+        CONTENT "@profile_data@\nconstexpr SyntaxProfile profiles[]{\n@profiles@};\n" @ONLY)
+
+# The Android shell's library graph is configured without the Android toolchain.
+if (WIN32 OR ANDROID OR HUXERUI_LIBRARY_GRAPH_ONLY)
+    include(plugin-sdk/PluginKitHost.cmake)
+endif ()
+
+if(NOT HUXERUI_LIBRARY_GRAPH_ONLY)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE FREEIDE_APP_VERSION="${PROJECT_VERSION}")
+    target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/bigobj>)
+    target_link_libraries(${PROJECT_NAME} PRIVATE nlohmann_json::nlohmann_json SweetLine::sweetline_static)
+    target_include_directories(${PROJECT_NAME} PRIVATE "${folio_syntax_include}")
+    if (APPLE)
+        set_property(TARGET ${PROJECT_NAME} PROPERTY OBJCXX_STANDARD 20)
+    elseif (WIN32)
+        target_compile_definitions(${PROJECT_NAME} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(${PROJECT_NAME} PRIVATE shell32)
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(FOLIO_GIO REQUIRED IMPORTED_TARGET gio-2.0)
+        pkg_check_modules(FOLIO_GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.14)
+        target_link_libraries(${PROJECT_NAME} PRIVATE PkgConfig::FOLIO_GIO PkgConfig::FOLIO_GTK4)
+    endif ()
+    if (IOS)
+        # HuxerUI's iOS core collects registered HuxerUI libraries. Xcode also
+        # needs the ordinary CMake archives used by those libraries.
+        file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/huxerui-ios/${PROJECT_NAME}/dependencies.rsp" CONTENT
+                "\"$<TARGET_FILE:SweetEditor::sweeteditor_static>\"\n\"$<TARGET_FILE:SweetLine::sweetline_static>\"\n-liconv\n")
+    endif ()
+endif()
+
+if (FREEIDE_BUILD_TESTS AND NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     enable_testing()
     add_subdirectory(tests)
 endif ()

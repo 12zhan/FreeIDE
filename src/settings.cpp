@@ -55,9 +55,8 @@ std::shared_ptr<const InstalledSyntax> ParseSyntax(std::string_view text) {
   if (suffixes.empty() || suffixes.size() > 32) throw std::invalid_argument("Specify 1 to 32 file suffixes, for example .demo");
   for (auto& suffix : suffixes) {
     suffix = LowerAscii(suffix);
-    if (!suffix.starts_with('.') || !IsRuleName(std::string_view(suffix).substr(1)) ||
-        suffix == ".md" || suffix == ".markdown" || suffix == ".json") {
-      throw std::invalid_argument("Use a simple suffix other than .md, .markdown, or .json");
+    if (!suffix.starts_with('.') || !IsRuleName(std::string_view(suffix).substr(1))) {
+      throw std::invalid_argument("Use a simple suffix such as .demo");
     }
   }
   const auto grammar = json.dump();

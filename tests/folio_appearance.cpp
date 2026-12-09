@@ -205,6 +205,9 @@ void CodeSettingsPersistence(const File& directory) {
         Check(!restored.SyntaxFor("main.demo") && restored.SyntaxFor("main.new"), "Replacement updates suffix matching");
         restored.RemoveSyntax("sample");
         Check(SettingsStore(directory).Syntaxes().empty(), "Removal survives reopening settings");
+        Check(restored.InstallSyntax(R"json({"name":"source","fileSuffixes":[".md",".json"],"states":{"default":[{"pattern":"source","style":"keyword"}]}})json").empty() &&
+                  restored.SyntaxFor("notes.md") && restored.SyntaxFor("settings.json"),
+              "Markdown and JSON use configurable source syntax rules");
       }},
   });
   UiTest ui(app);

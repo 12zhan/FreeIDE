@@ -2,6 +2,8 @@
 
 FreeIDE is a standalone source-code editor built with Lib-CodeEditor and HuxerUI. It includes a code workspace, SweetLine syntax highlighting, the bundled Maple Mono font, native plugins, and a desktop command line. Its Android application ID is `com.xiaoa.freeide`.
 
+The [distribution and ecosystem plan](docs/ecosystem-plan.md), [signing proposal](docs/signing-plan.md), [plugin API audit](docs/plugin-api-audit.md), and [test report](docs/ecosystem-test-report.md) distinguish currently available releases from planned signed repositories and plugin-market capabilities.
+
 ## Code editor settings
 
 The code editor defaults to the bundled Maple Mono font from the Lib-CodeEditor preview. In **Settings → Editor**, select **Maple Mono (built in)** or **Use system monospace**, or enter the name of an installed font family and select **Apply**. The code editor and font preview use the same setting. Maple Mono is distributed under the [SIL Open Font License 1.1](resources/raw/fonts/MapleMono-LICENSE.txt).

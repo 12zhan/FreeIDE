@@ -1,0 +1,59 @@
+# FreeIDE 分发生态审查与测试报告
+
+日期：2026-12-10。主线基线：`13ae29a`，本地工作分支：`ecosystem/distribution-audit`。
+
+## 已核对的远程事实
+
+- GitHub `Free-IDE/FreeIDE` main 指向 `13ae29a1e1949ebd4c62020fb283fc4b8a550a9f`。
+- 正式 `v0.1.0` Release 已发布，非 draft、非 prerelease；包含 10 个应用安装包、2 个插件 SDK、SHA256SUMS。
+- Release workflow `48324535596` 已成功；发布资产由 Actions 构建，再由 `gh release` 自动上传。
+- 组织仓库列表：FreeIDE、plugin-side-panel。
+- 主仓库 Actions Secrets 列表为空；github-pages environment 只有分支策略，没有 required reviewer 保护。
+- `https://free-ide.github.io/FreeIDE/` 返回 200，已显示 v0.1.0。
+- 组织根 `https://free-ide.github.io/` 返回 404；根 install.sh 未证实可用（探测网络错误），仓库也没有安装脚本。
+- `/FreeIDE/apt/dists/stable/InRelease` 与 `/FreeIDE/rpm/x86_64/repodata/repomd.xml.asc` 返回 404。现阶段不能声称在线签名软件源已可安装。
+
+## 本地验证记录
+
+| 项目 | 结果 | 范围 |
+| --- | --- | --- |
+| 原有 Python 发布/SDK/Pages 测试 | 11/11 通过 | 包版本、身份校验、分页、静态站、SDK 选择和归档 |
+| Actionlint | 通过 | 现有工作流语法 |
+| 根项目 Linux C++ 回归 | 前一轮 4/4 通过 | 主项目迁移已验收，本轮不重复核心重构 |
+| 五平台构建/发行 | 已核对成功 Actions | Windows、Linux、macOS、Android、iOS；不等价于目标发行版安装验证 |
+| 公网 Linux DEB/RPM 完整校验 | 待完成下载 | 网络传输超时；不使用不完整文件推断 ABI |
+| 生产签名验证 | 未执行/未配置 | 不存在可核对的生产信任锚和 Secrets |
+| Ubuntu/Debian/Fedora/RHEL/openSUSE 安装升级卸载 | 未执行 | 当前环境为 Android 上 Ubuntu ARM64，未具备这些干净系统/VM |
+| 统一安装脚本异常路径 | 未执行 | 脚本尚未实现和部署 |
+| 市场依赖解析/远程安装器 | 未实现 | 当前 FreeIDE 只提供组织链接和本地 `.fpk` 安装 |
+
+## 本阶段新增验证结果
+
+- **15/15 Python 测试通过**。新增真实微型 DEB tar payload 读取测试、路径穿越拒绝、链接逃逸/循环拒绝、伪造/空二进制拒绝、RPM XML 元数据字段校验、损坏 DEB 拒绝。
+- 渲染后的 deb822 安装片段通过 `bash -n`，只检查语法，没有执行 sudo 或改写系统配置。
+- 使用本地构建的惰性 DEB/RPM fixture 和一日有效的 **LOCAL TEST ONLY** RSA 密钥，完整运行软件源生成器成功。没有执行 fixture 中的程序，也没有导入生产密钥。
+- `gpgv` 分别验证 APT InRelease、Release.gpg 和 RPM repomd.xml.asc；隔离 RPM 数据库验证 RPM 包 RSA/SHA256 签名、header/payload digests 均通过。
+- 上述仅证明生成器和签名路径在本地 fixture 上工作，不代表真实发行包可在目标系统安装；APT/DNF 客户端安装、升级、卸载及多发行版运行仍未验收。
+- 正式 x86_64 安装包下载多次超时，未使用本地 ARM64 缓存替代真实 Release 的 ABI 证据。未完成的下载文件不能用于兼容性结论。
+
+测试密钥只用于临时测试环境，不用于生产。Actionlint 和 `git diff --check` 均通过。
+
+## 审查发现与处置
+
+1. **发行页旧插件问题已解决**：正式应用 v0.1.0 已实际存在，不应再次创建同版本或覆盖资产。
+2. **硬件/发行版范围**：正式 Linux 构建只有 x86_64，GTK >=4.14。Debian 12、Ubuntu 22.04 默认 GTK 不满足，企业级 RPM 兼容未验证；ARM64 软件源未实现。网站说明需收窄。
+3. **包内路径验证**：旧 DEB listing 用 `lstrip('.')`，可能抹掉非法 `../` 前缀；仅检查路径名，不能排除用符号链接伪造二进制。正在改用真实 tar 成员/RPM 文件元数据验证。
+4. **信任引导**：原 APT 说明没有强制核对公钥指纹，失败下载可能截断已有 keyring。改为临时文件、完整指纹比较、deb822 Signed-By 和拒绝覆盖不同配置的说明。
+5. **生产密钥**：原 workflow 只有存在可选公钥时才约束导入密钥；当前没有 committed public key。上线前必须固定公钥/主指纹并保护 environment。
+6. **源完整性与维护**：原生成器支持签名，但没有真实包管理器验收；APT 缺 Valid-Until/by-hash；签名缺失会退化成无源下载页。生产应失败关闭并保留上次部署。
+7. **包 PATH**：现有系统包只安装 `/usr/lib/freeide/bin/FreeIDE`，缺少 `/usr/bin` 入口。需要在下一包版本修复并做实际原生安装测试，不能篡改现有 v0.1.0。
+8. **插件 API 文档**：无当前运行时 host_version/依赖解析字段，不能照拟议市场 schema 虚构宿主能力。SDK provenance 与 target/cpp_abi 实际校验必须区分。
+
+## 当前真实可用的入口
+
+- 主程序下载：https://github.com/Free-IDE/FreeIDE/releases/tag/v0.1.0
+- 官网下载页：https://free-ide.github.io/FreeIDE/
+- 侧栏插件：https://github.com/Free-IDE/plugin-side-panel/releases/tag/v0.1.0
+- Git 安装/构建入口保持 README 中的项目指令。
+
+在软件源和安装矩阵验收前，不提供看似已经可用的 `curl ... | sudo bash` 或 `apt install freeide` 一行入口。

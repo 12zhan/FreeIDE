@@ -31,7 +31,7 @@
       <p><a href="https://github.com/@REPOSITORY@/releases">全部版本与发行说明</a> · <a href="https://github.com/@REPOSITORY@/actions/workflows/ci.yml">查看 CI 结果</a></p>
       <ul>
         <li>Windows 提供 EXE 安装包（WiX Setup）与便携 ZIP 归档。</li>
-        <li>Linux 提供便携归档（tar.xz）、AppImage、Debian/Ubuntu（deb）与 Fedora/RPM（rpm）。</li>
+        <li>Linux 当前提供 x86_64 的 tar.xz、AppImage、DEB 和 RPM；在 Ubuntu 24.04 上构建。发行版安装兼容性仍需逐项验证，包格式不代表支持所有 Debian 或 RPM 系统。</li>
         <li>macOS 归档与 DMG 未使用 Developer ID 签名，也未经公证。</li>
         <li>Android APK 可直接侧载安装；iOS IPA <strong>未签名</strong>，需自行签名后侧载。</li>
       </ul>
@@ -39,7 +39,7 @@
 
     <section id="repositories">
       <h2>Linux 软件仓库</h2>
-      <p>仅收录公开的稳定 Release；预发布版本不会进入稳定仓库。当前架构为 amd64 / x86_64。安装前需要可用的 GTK 4 图形环境。</p>
+      <p>软件源只收录公开的稳定 Release。当前 Linux 包为 amd64 / x86_64，要求 GTK 4.14 或更高版本及兼容的 glibc、C++ 运行时。Ubuntu 22.04、Debian 12 的默认 GTK 不满足要求；Fedora、openSUSE 和企业级发行版需要单独通过安装测试。AppImage 和便携归档同样受系统 ABI 限制。</p>
       @REPOSITORY_INSTALLATION@
     </section>
   </main>

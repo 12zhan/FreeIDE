@@ -87,7 +87,7 @@ def package_linux(dist_dir, version):
     ]
     staging = next((d for d in appdir_candidates if d.is_dir() and (d / "usr" / "bin" / "FreeIDE").is_file()), None)
     if staging is None:
-        # Fallback: extract the AppImage we just built so the portable archive is guaranteed self-contained
+        # Reuse the AppImage payload; its system-library and ABI requirements still apply.
         import tempfile
         with tempfile.TemporaryDirectory(prefix="freeide-portable-") as tmp:
             subprocess.run([str(target_appimage), "--appimage-extract"], cwd=tmp, check=True)

@@ -1,20 +1,40 @@
-      <p>仓库签名密钥指纹：<code class="fingerprint">@FINGERPRINT@</code>。</p>
+      <p>仓库签名密钥完整指纹：<code class="fingerprint">@FINGERPRINT@</code>。请通过项目已审阅的密钥文档独立核对此值；SHA256SUMS 不是数字签名。</p>
+      <p>以下命令仅用于已通过兼容性测试、并实际提供签名索引的软件源。当前包要求 GTK ≥ 4.14；请先阅读上方系统限制。需要 curl、ca-certificates 和 GnuPG。</p>
 
-      <h3 id="apt-title">Debian / Ubuntu · APT</h3>
-      <p>先安装 <code>curl</code> 与 <code>ca-certificates</code>，再执行：</p>
-      <pre tabindex="0" role="region" aria-labelledby="apt-title"><code>sudo install -d -m 0755 /etc/apt/keyrings
-curl --fail --location --proto '=https' '@BASE_URL@/apt/freeide.asc' \
-  | sudo tee /etc/apt/keyrings/freeide.asc &gt; /dev/null
-sudo chmod 0644 /etc/apt/keyrings/freeide.asc
-printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/freeide.asc] @BASE_URL@/apt stable main' \
-  | sudo tee /etc/apt/sources.list.d/freeide.list
+      <h3 id="apt-title">APT · 使用独立 keyring 和 deb822</h3>
+      <pre tabindex="0" role="region" aria-labelledby="apt-title"><code>set -eu
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+curl --fail --location --proto '=https' --proto-redir '=https' \
+  '@BASE_URL@/apt/freeide.asc' --output "$work/freeide.asc"
+actual=$(gpg --batch --show-keys --with-colons "$work/freeide.asc" \
+  | awk -F: '$1 == "fpr" { print $10; exit }')
+[ "$actual" = '@FINGERPRINT@' ] || { echo 'GPG fingerprint mismatch' >&amp;2; exit 1; }
+cat &gt; "$work/freeide.sources" &lt;&lt;'EOF'
+Types: deb
+URIs: @BASE_URL@/apt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/freeide.asc
+EOF
+# Stop rather than overwrite a different administrator configuration.
+for file in /etc/apt/keyrings/freeide.asc /etc/apt/sources.list.d/freeide.sources; do
+  if [ -e "$file" ] &amp;&amp; ! cmp -s "$work/$(basename "$file")" "$file"; then
+    echo "Existing configuration differs: $file" >&amp;2
+    exit 1
+  fi
+done
+[ ! -e /etc/apt/sources.list.d/freeide.list ] || { echo 'Review existing freeide.list first' >&amp;2; exit 1; }
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo install -m 0644 "$work/freeide.asc" /etc/apt/keyrings/freeide.asc
+sudo install -m 0644 "$work/freeide.sources" /etc/apt/sources.list.d/freeide.sources
 sudo apt update
 sudo apt install freeide</code></pre>
-      <p><a href="apt/dists/stable/InRelease">APT 签名索引</a> · <a href="apt/freeide.asc">APT 公开密钥</a></p>
+      <p><a href="apt/dists/stable/InRelease">APT 签名索引</a> · <a href="apt/freeide.asc">APT 公钥</a>。更新使用 <code>sudo apt update &amp;&amp; sudo apt upgrade</code>，卸载使用 <code>sudo apt remove freeide</code>。</p>
 
-      <h3 id="rpm-title">Fedora / RPM · DNF</h3>
-      <pre tabindex="0" role="region" aria-labelledby="rpm-title"><code>sudo curl --fail --location --proto '=https' \
-  '@BASE_URL@/rpm/freeide.repo' --output /etc/yum.repos.d/freeide.repo
-sudo dnf install freeide</code></pre>
-      <p>首次导入密钥时核对上方指纹。配置同时启用包签名 <code>gpgcheck=1</code> 和元数据签名 <code>repo_gpgcheck=1</code>。</p>
-      <p><a href="rpm/freeide.repo">DNF 仓库配置</a> · <a href="rpm/x86_64/repodata/repomd.xml.asc">RPM 元数据签名</a> · <a href="rpm/freeide.asc">RPM 公开密钥</a></p>
+      <h3 id="rpm-title">RPM · 包和元数据都验证签名</h3>
+      <p>Fedora、openSUSE、RHEL/Rocky/AlmaLinux 的仓库路径、依赖与版本需要各自验收。当前 RPM 文件不代表这些系统均受支持。</p>
+      <p>兼容性测试通过后，下载公钥到临时目录，使用 <code>gpg --show-keys --with-colons</code> 提取完整指纹并与上方值比较，再用 <code>sudo rpm --import</code> 导入。审阅并保存 <a href="rpm/freeide.repo">仓库配置</a>，保留 <code>gpgcheck=1</code> 和 <code>repo_gpgcheck=1</code>；已有不同配置时先停止，不直接覆盖。</p>
+      <p>使用 DNF 的已支持系统可运行 <code>sudo dnf install freeide</code>，更新使用 <code>sudo dnf upgrade freeide</code>，卸载使用 <code>sudo dnf remove freeide</code>。其他包管理器的命令应随对应系统测试结果公布。</p>
+      <p><a href="rpm/x86_64/repodata/repomd.xml.asc">RPM 元数据签名</a> · <a href="rpm/freeide.asc">RPM 公钥</a></p>

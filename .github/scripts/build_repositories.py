@@ -8,6 +8,7 @@ and gpg are required.
 """
 
 import argparse
+from dataclasses import dataclass
 import gzip
 import hashlib
 import os
@@ -15,8 +16,11 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import shutil
+import stat
+import tarfile
 import tempfile
 from urllib.parse import urlsplit
+import xml.etree.ElementTree as ET
 
 
 ASSET = re.compile(r"FreeIDE-(.+)-linux-(amd64\.deb|x86_64\.rpm)\Z")
@@ -56,19 +60,86 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def check_payload_paths(names, source):
-    has_binary = False
-    has_resources = False
-    for name in names:
-        posix = PurePosixPath(name)
-        if not posix.is_absolute() or ".." in posix.parts or "\n" in name or "\t" in name:
-            raise RuntimeError(f"Unsafe payload path in {source}: {name!r}")
-        if posix.name == "FreeIDE" and "bin" in posix.parts:
-            has_binary = True
-        if posix.name == "resources.bin":
-            has_resources = True
-    if not has_binary or not has_resources:
-        raise RuntimeError(f"Package {source} is missing FreeIDE binary or resources.bin")
+@dataclass(frozen=True)
+class PayloadMember:
+    name: str
+    mode: int
+    size: int
+    link: str = ""
+    hardlink: bool = False
+
+
+def payload_path(name, source, *, archive=False):
+    # Strip only the conventional tar prefix, never arbitrary dots or traversal.
+    if archive and name == "./":
+        name = "."
+    elif archive and name.startswith("./"):
+        name = name[2:]
+    if not name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        raise RuntimeError(f"Unsafe payload path in {source}: {name!r}")
+    path = PurePosixPath(name)
+    if ".." in path.parts or (not archive and not path.is_absolute()) or (archive and path.is_absolute()):
+        raise RuntimeError(f"Unsafe payload path in {source}: {name!r}")
+    return "/" + str(path).lstrip("/") if str(path) != "." else "/"
+
+
+def check_payload_paths(members, source):
+    entries = {}
+    for member in members:
+        name = payload_path(member.name, source)
+        kind = stat.S_IFMT(member.mode)
+        if (name in entries or member.size < 0
+                or kind not in {stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK}
+                or (member.hardlink and kind != stat.S_IFREG)
+                or (bool(member.link) != (kind == stat.S_IFLNK or member.hardlink))):
+            raise RuntimeError(f"Invalid or duplicate payload member in {source}: {name!r}")
+        entries[name] = member
+
+    directories = {"/"}
+    for name in entries:
+        for parent in PurePosixPath(name).parents:
+            parent_name = str(parent)
+            if parent_name in entries and not stat.S_ISDIR(entries[parent_name].mode):
+                raise RuntimeError(f"Payload path has a non-directory parent in {source}: {name!r}")
+            directories.add(parent_name)
+
+    def resolve_link(name, seen):
+        if name in seen:
+            raise RuntimeError(f"Payload link cycle in {source}: {name!r}")
+        member = entries.get(name)
+        if member is None:
+            if name in directories:
+                return
+            raise RuntimeError(f"Payload link target is outside the package in {source}: {name!r}")
+        if not member.link:
+            return
+        target = member.link
+        if any(ord(c) < 32 or ord(c) == 127 for c in target):
+            raise RuntimeError(f"Unsafe payload link in {source}: {target!r}")
+        # Tar hardlink names are archive-root relative; symlinks are parent relative.
+        parts = [] if target.startswith("/") or member.hardlink else list(PurePosixPath(name).parent.parts[1:])
+        for part in target.split("/"):
+            if part in {"", "."}:
+                continue
+            parent = entries.get("/" + "/".join(parts))
+            if parent is not None and not stat.S_ISDIR(parent.mode):
+                raise RuntimeError(f"Payload link traverses a non-directory in {source}: {target!r}")
+            if part == "..":
+                if not parts:
+                    raise RuntimeError(f"Payload link escapes package root in {source}: {target!r}")
+                parts.pop()
+            else:
+                parts.append(part)
+        resolve_link("/" + "/".join(parts), seen | {name})
+
+    for name, member in entries.items():
+        if member.link:
+            resolve_link(name, set())
+    binary = entries.get("/usr/lib/freeide/bin/FreeIDE")
+    resources = entries.get("/usr/lib/freeide/bin/FreeIDE.resources/huxerui/resources.bin")
+    if (binary is None or not stat.S_ISREG(binary.mode) or binary.link or binary.size <= 0 or not binary.mode & 0o111
+            or resources is None or not stat.S_ISREG(resources.mode) or resources.link or resources.size <= 0):
+        raise RuntimeError(f"Package {source} is missing regular executable FreeIDE or matching nonempty resources.bin")
 
 
 def validate_deb(path, version):
@@ -81,23 +152,34 @@ def validate_deb(path, version):
     expected_version, _, _ = package_versions(version)
     if parsed != {"Package": "freeide", "Architecture": "amd64", "Version": expected_version}:
         raise RuntimeError(f"Unexpected deb name, architecture, or version in {path}: {parsed!r}")
-    listing = text(["dpkg-deb", "--contents", str(path)])
-    names = []
-    for line in listing.splitlines():
-        parts = line.split()
-        if not parts:
-            continue
-        raw_name = parts[-1]
-        if raw_name == "->":
-            continue
-        if "->" in parts:
-            idx = parts.index("->")
-            raw_name = parts[idx - 1]
-        rel = raw_name.lstrip(".")
-        if not rel.startswith("/"):
-            rel = "/" + rel
-        names.append(rel.rstrip("/") or "/")
-    check_payload_paths(names, path)
+    members = []
+    with subprocess.Popen(["dpkg-deb", "--fsys-tarfile", str(path)], stdout=subprocess.PIPE) as process:
+        try:
+            with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
+                for member in archive:
+                    if member.isfile() or member.islnk():
+                        kind = stat.S_IFREG
+                    elif member.isdir():
+                        kind = stat.S_IFDIR
+                    elif member.issym():
+                        kind = stat.S_IFLNK
+                    else:
+                        raise RuntimeError(f"Unsupported payload member in {path}: {member.name!r}")
+                    members.append(PayloadMember(payload_path(member.name, path, archive=True),
+                                                 kind | (member.mode & 0o7777), member.size,
+                                                 member.linkname, member.islnk()))
+            # Consume tar padding too, and require decompression to succeed.
+            while process.stdout.read(1024 * 1024):
+                pass
+            if process.wait():
+                raise RuntimeError(f"Could not read deb payload in {path}")
+        except (tarfile.TarError, OSError) as error:
+            raise RuntimeError(f"Malformed deb payload in {path}: {error}") from error
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.stdout.close()
+    check_payload_paths(members, path)
 
 
 def validate_rpm(path, version):
@@ -105,9 +187,22 @@ def validate_rpm(path, version):
     identity = text(["rpm", "-qp", "--qf", "%{NAME}\t%{ARCH}\t%{VERSION}\t%{RELEASE}", str(path)]).strip().split("\t")
     if identity != ["freeide", "x86_64", expected_version, expected_release]:
         raise RuntimeError(f"Unexpected rpm name, architecture, or version in {path}: {identity!r}")
-    listing = text(["rpm", "-qpl", str(path)])
-    names = [line.strip() for line in listing.splitlines() if line.strip()]
-    check_payload_paths(names, path)
+    # RPM's XML formatter escapes filenames and links, so delimiters in names
+    # cannot masquerade as additional records in a human-readable listing.
+    query = "<files>[<file>%{FILENAMES:xml}%{FILEMODES:xml}%{FILESIZES:xml}%{FILELINKTOS:xml}</file>]</files>"
+    listing = text(["rpm", "-qp", "--qf", query, str(path)])
+    try:
+        root = ET.fromstring(listing)
+        if root.tag != "files":
+            raise ValueError("unexpected root")
+        members = []
+        for row in root:
+            if row.tag != "file" or [child.tag for child in row] != ["string", "integer", "integer", "string"]:
+                raise ValueError("unexpected file metadata")
+            members.append(PayloadMember(row[0].text or "", int(row[1].text), int(row[2].text), row[3].text or ""))
+    except (ET.ParseError, TypeError, ValueError) as error:
+        raise RuntimeError(f"Malformed rpm payload metadata in {path}: {error}") from error
+    check_payload_paths(members, path)
 
 
 def collect_assets(root):

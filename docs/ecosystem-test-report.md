@@ -7,10 +7,10 @@
 - GitHub `Free-IDE/FreeIDE` main 指向 `13ae29a1e1949ebd4c62020fb283fc4b8a550a9f`。
 - 正式 `v0.1.0` Release 已发布，非 draft、非 prerelease；包含 10 个应用安装包、2 个插件 SDK、SHA256SUMS。
 - Release workflow `48324535596` 已成功；发布资产由 Actions 构建，再由 `gh release` 自动上传。
-- 组织仓库列表：FreeIDE、plugin-side-panel。
+- 初始审查时为 FreeIDE、plugin-side-panel；用户确认后已创建 FreeIDE-Plugins、FreeIDE-Repository、FreeIDE-Website，并将原示例仓库复用重命名为 Plugin-Example。
 - 主仓库 Actions Secrets 列表为空；github-pages environment 只有分支策略，没有 required reviewer 保护。
 - `https://free-ide.github.io/FreeIDE/` 返回 200，已显示 v0.1.0。
-- 组织根 `https://free-ide.github.io/` 返回 404；根 install.sh 未证实可用（探测网络错误），仓库也没有安装脚本。
+- 组织根 `https://free-ide.github.io/` 未部署；新官网和插件市场分别使用项目路径 `/FreeIDE-Website/` 与 `/FreeIDE-Plugins/`，已返回 200。根 install.sh 不可用。
 - `/FreeIDE/apt/dists/stable/InRelease` 与 `/FreeIDE/rpm/x86_64/repodata/repomd.xml.asc` 返回 404。现阶段不能声称在线签名软件源已可安装。
 
 ## 本地验证记录
@@ -50,11 +50,20 @@
 7. **包 PATH**：现有系统包只安装 `/usr/lib/freeide/bin/FreeIDE`，缺少 `/usr/bin` 入口。需要在下一包版本修复并做实际原生安装测试，不能篡改现有 v0.1.0。
 8. **插件 API 文档**：无当前运行时 host_version/依赖解析字段，不能照拟议市场 schema 虚构宿主能力。SDK provenance 与 target/cpp_abi 实际校验必须区分。
 
+## 已建立的独立仓库（2026-12-10）
+
+- **FreeIDE-Plugins**：23 项 Python 测试、真实 FPK 检查和 JS 搜索测试通过；GitHub catalog CI 和 Pages 部署成功，公开索引含 1 个真实插件。版本/依赖声明未被当前宿主实施，索引显式标记该限制。
+- **FreeIDE-Repository**：27 项本地测试、临时测试密钥签名和真实发行资产的生成器验证通过；独立 CI 已通过。生产 key/policy 未启用，install.sh 拒绝执行；真实包管理器安装矩阵仍待 CI 验收。
+- **FreeIDE-Website**：15 项 Node 测试通过；官网已返回 200。首次匿名 API 403 已以固定端点只读 CI token 修复。项目路径安装脚本是安全的 unavailable stub。
+- **Plugin-Example**：6 项本地测试、两端发布 SDK 编译（含文档绘制/项目/生命周期 recipe）通过；已有 v0.1.0 未改动，开发文档与 AI 指南已提交，GitHub 独立构建 CI 运行中。尚无本轮 GUI 激活/卸载/升级测试，不将编译当作运行验收。
+
 ## 当前真实可用的入口
 
 - 主程序下载：https://github.com/Free-IDE/FreeIDE/releases/tag/v0.1.0
-- 官网下载页：https://free-ide.github.io/FreeIDE/
-- 侧栏插件：https://github.com/Free-IDE/plugin-side-panel/releases/tag/v0.1.0
+- 独立官网：https://free-ide.github.io/FreeIDE-Website/
+- 插件市场：https://free-ide.github.io/FreeIDE-Plugins/
+- 旧官网下载页：https://free-ide.github.io/FreeIDE/
+- 侧栏插件：https://github.com/Free-IDE/Plugin-Example/releases/tag/v0.1.0
 - Git 安装/构建入口保持 README 中的项目指令。
 
 在软件源和安装矩阵验收前，不提供看似已经可用的 `curl ... | sudo bash` 或 `apt install freeide` 一行入口。

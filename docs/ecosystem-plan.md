@@ -8,27 +8,27 @@ FreeIDE 是 HuxerUI 0.5.5 / C++20 / Lib-CodeEditor 应用，主项目已经位�
 
 `v0.1.0` 正式发行已成功：10 个安装包、Windows/Android 两种 SDK ZIP、SHA256SUMS，共 13 项资产。Release Actions 由 `v*` tag 触发，用 GitHub CLI 发布，所有平台成功后才创建正式发行。旧 `plugin-side-panel-v0.1.0` 是历史插件发行，不是最新主程序。
 
-当前只有 `FreeIDE` 和 `plugin-side-panel` 两个公开组织仓库。官网在 `https://free-ide.github.io/FreeIDE/`。组织根网站、统一 install.sh 和已签名的在线软件源尚未部署。主仓库没有 Actions Secrets；没有生产仓库 GPG 公钥或已配置的签名密钥。SHA256SUMS 没有数字签名，不能作为发布者身份认证。
+初始审查时只有 `FreeIDE` 和 `plugin-side-panel` 两个公开组织仓库；用户确认后已按下表创建/复用五个仓库。现有官网在 `https://free-ide.github.io/FreeIDE/`。组织根网站、统一 install.sh 和已签名的在线软件源尚未部署。主仓库没有 Actions Secrets；没有生产仓库 GPG 公钥或已配置的签名密钥。SHA256SUMS 没有数字签名，不能作为发布者身份认证。
 
 ## 仓库职责与拟议布局
 
-创建前确认以下名称和权限；复用现有仓库，不迁移或覆盖已有发行。
+以下名称与公开仓库权限已由用户确认并创建；复用现有示例仓库并重命名，未覆盖已有发行。
 
 | 仓库 | 职责 | 初始权限 |
 | --- | --- | --- |
 | `Free-IDE/FreeIDE`（已有） | 应用、API/SDK、构建测试、正式 Release | 受保护 main；tag 发布受控 |
-| `Free-IDE/plugin-side-panel`（已有） | 独立 Plugin-Example、模板、实际 API 和 AI 开发指南、插件 tag 发布 | 插件维护者写；无需主仓库写权限 |
-| `Free-IDE/FreeIDE-Plugins`（拟建） | 独立插件目录、元数据 schema、验证和静态市场 | 公共 PR；目录发布不执行插件源码 |
-| `Free-IDE/FreeIDE-Repository`（拟建） | 校验稳定 Release、按发行版生成软件源、签名和发布 | 签名任务使用受保护 environment |
-| `Free-IDE/Free-IDE.github.io`（拟建） | 组织根官网、下载、教程、安装脚本和市场入口 | 公共静态站；不持有私钥 |
+| `Free-IDE/Plugin-Example`（复用重命名） | 独立 Plugin-Example、模板、实际 API 和 AI 开发指南、插件 tag 发布 | 插件维护者写；无需主仓库写权限 |
+| `Free-IDE/FreeIDE-Plugins`（已创建） | 独立插件目录、元数据 schema、验证和静态市场 | 公共 PR；目录发布不执行插件源码 |
+| `Free-IDE/FreeIDE-Repository`（已创建） | 校验稳定 Release、按发行版生成软件源、签名和发布 | 签名任务使用受保护 environment |
+| `Free-IDE/FreeIDE-Website`（已创建） | 官网、下载、教程、项目路径安装脚本和市场入口 | 公共静态站；不持有私钥 |
 
-不再新建重复的 Plugin-Example 和 FreeIDE-Website。侧栏示例和组织根 Pages 分别承担这两个角色。
+Plugin-Example 保留原 plugin-side-panel 的历史、发行和 GitHub 重定向。FreeIDE-Website 使用项目 Pages，不额外创建组织根 Pages 仓库。
 
 ```text
 FreeIDE/
   src/ platform/ resources/ plugin-sdk/ tests/
   .github/workflows/{ci,desktop,mobile,release}.yml
-plugin-side-panel/
+Plugin-Example/
   CMakeLists.txt plugin.json.in side_panel.cpp LICENSE
   docs/{compatibility,lifecycle,packaging,ai-agent-guide}.md
   .github/workflows/{ci,release}.yml
@@ -42,12 +42,12 @@ FreeIDE-Repository/
   keys/freeide.asc
   scripts/{fetch_release,build_repositories,verify_repositories}.py
   tests/ .github/workflows/{validate,publish}.yml
-Free-IDE.github.io/
+FreeIDE-Website/
   index.html install.sh docs/ plugins/
   .github/workflows/pages.yml
 ```
 
-软件源拟以 `https://free-ide.github.io/FreeIDE-Repository/` 为静态基础地址；根 `install.sh` 明确引用它。根站与软件源各自部署，不让网站更新覆盖软件源目录。既有 `/FreeIDE/` 下载页在过渡期保留。
+软件源拟以 `https://free-ide.github.io/FreeIDE-Repository/` 为静态基础地址；网站项目路径的 `install.sh` 明确引用它。网站与软件源各自部署，不让网站更新覆盖软件源目录。既有 `/FreeIDE/` 下载页在过渡期保留。
 
 ## Linux 支持边界
 
@@ -64,7 +64,7 @@ Free-IDE.github.io/
 | Arch / Tumbleweed | 未支持原生包安装 | 实需确认后增 PKGBUILD/原生测试；便携包仍受系统 ABI 限制 |
 | Alpine/musl | 当前 glibc 构建不兼容 | 独立技术路线，当前安装脚本拒绝 |
 
-发行包还需测量 ELF 所需 GLIBC、GLIBCXX、CXXABI、共享库与 DEB/RPM 声明依赖。AppImage/tar 不能保证消除旧系统 GTK/glibc 限制。现有 RPM 不能仅以 `gtk4 >= 4.14` 宣称兼容所有 RPM 系发行版。
+已对正式 v0.1.0 x86_64 包测得 ELF 需求 GLIBC_2.38、GLIBCXX_3.4.31、CXXABI_1.3.15；DEB 依赖包括 libstdc++6 >=14、libglib2.0-0t64 >=2.79.0 和 GTK >=4.14。后续每个构建仍需重新测量并验证依赖解析。AppImage/tar 不能保证消除旧系统 GTK/glibc 限制。现有 RPM 不能仅以 `gtk4 >= 4.14` 宣称兼容所有 RPM 系发行版。
 
 ## 阶段与验收门
 
@@ -74,7 +74,7 @@ Free-IDE.github.io/
 4. **安装脚本**：只为通过安装矩阵的系统生成可用入口。测试脚本的发行版/架构/root/网络/错误密钥/已存在配置；不能静默覆盖管理员配置。生产未就绪时明确退出，不给不可用的一行安装命令。
 5. **独立插件目录**：与主程序发布分离；先验证 schema、包和静态目录，再决定主程序接入。用户此前选择手工下载，最新需求提出市场安装器；在目录可用、兼容策略和依赖机制明确前保留当前本地安装入口。
 6. **插件开发文档与 CI**：复用侧栏示例，基于已发布 SDK 添加生命周期、UI/项目上下文/绘制边界、构建打包调试、AI 指南。tag CI 消费发布 SDK，不依赖主仓库 checkout。
-7. **官网整合**：组织根 Pages 汇总下载、源配置、插件目录、更新与 FAQ。软件源/市场生成在 Actions，不在浏览器执行。
+7. **官网整合**：FreeIDE-Website 的项目 Pages 汇总下载、源配置、插件目录、更新与 FAQ。软件源/市场生成在 Actions，不在浏览器执行。
 
 每阶段报告成功、失败和未测试项；只有对应测试通过才标为完成。
 
@@ -95,7 +95,7 @@ Free-IDE.github.io/
   "author": "FreeIDE contributors",
   "category": "examples",
   "license": "MIT",
-  "repository": "https://github.com/Free-IDE/plugin-side-panel",
+  "repository": "https://github.com/Free-IDE/Plugin-Example",
   "releases": []
 }
 ```
@@ -114,6 +114,7 @@ Free-IDE.github.io/
 
 ## 待确认的具体方案
 
-1. 创建上述三个公开仓库，组织管理员维护；复用已有 plugin-side-panel，不重命名其现有发行 URL。
+1. 已按确认创建 FreeIDE-Plugins、FreeIDE-Repository、FreeIDE-Website，plugin-side-panel 重命名为 Plugin-Example。GitHub 重定向保留旧地址；后续文档使用新规范地址。
 2. 生产 GPG 密钥由项目所有者离线生成并保管主密钥，只把专用签名子密钥和口令放入 `FreeIDE-Repository` 受保护 environment Secrets。先提交公钥、完整指纹和轮换策略，经审阅后部署。详见 signing-plan.md。
-3. 第一版自动安装只开放完成实际安装测试的 x86_64 系统；不自动宣称所有 Debian/RPM 发行版和 ARM64 支持。
+3. 官网默认地址为 `https://free-ide.github.io/FreeIDE-Website/`，组织根 `/install.sh` 尚无部署，需另建组织根站或自定义域名才能提供。
+4. 第一版自动安装只开放完成实际安装测试的 x86_64 系统；不自动宣称所有 Debian/RPM 发行版和 ARM64 支持。

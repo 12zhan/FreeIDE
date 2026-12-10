@@ -21,7 +21,7 @@
 | Actionlint | 通过 | 现有工作流语法 |
 | 根项目 Linux C++ 回归 | 前一轮 4/4 通过 | 主项目迁移已验收，本轮不重复核心重构 |
 | 五平台构建/发行 | 已核对成功 Actions | Windows、Linux、macOS、Android、iOS；不等价于目标发行版安装验证 |
-| 公网 Linux DEB/RPM 完整校验 | 待完成下载 | 网络传输超时；不使用不完整文件推断 ABI |
+| 公网 Linux DEB/RPM 完整校验 | 通过 | 完整大小、Release SHA256SUMS 与资产摘要匹配；加固校验器检查真实 payload |
 | 生产签名验证 | 未执行/未配置 | 不存在可核对的生产信任锚和 Secrets |
 | Ubuntu/Debian/Fedora/RHEL/openSUSE 安装升级卸载 | 未执行 | 当前环境为 Android 上 Ubuntu ARM64，未具备这些干净系统/VM |
 | 统一安装脚本异常路径 | 未执行 | 脚本尚未实现和部署 |
@@ -34,7 +34,8 @@
 - 使用本地构建的惰性 DEB/RPM fixture 和一日有效的 **LOCAL TEST ONLY** RSA 密钥，完整运行软件源生成器成功。没有执行 fixture 中的程序，也没有导入生产密钥。
 - `gpgv` 分别验证 APT InRelease、Release.gpg 和 RPM repomd.xml.asc；隔离 RPM 数据库验证 RPM 包 RSA/SHA256 签名、header/payload digests 均通过。
 - 上述仅证明生成器和签名路径在本地 fixture 上工作，不代表真实发行包可在目标系统安装；APT/DNF 客户端安装、升级、卸载及多发行版运行仍未验收。
-- 正式 x86_64 安装包下载多次超时，未使用本地 ARM64 缓存替代真实 Release 的 ABI 证据。未完成的下载文件不能用于兼容性结论。
+- 正式 x86_64 DEB（6,022,188 字节，SHA-256 `1b9853e52fa4b3038ee4b2515eb43ae46a889e071ef33041e59c7f1a99cbd6f7`）和 RPM（5,994,209 字节，SHA-256 `2cbea515c77e18ebd044774f0b0503414967302e639a84d48b25c78d9c1e9288`）下载完成，匹配 Release SHA256SUMS，且通过新校验器。只读取包和 ELF，没有执行包中程序。
+- 正式 x86_64 ELF 的版本需求上限为 GLIBC_2.38、GLIBCXX_3.4.31、CXXABI_1.3.15。DEB 还声明 `libgtk-4-1 >=4.14`、`libstdc++6 >=14`、`libglib2.0-0t64 >=2.79.0`，依赖 GTK/Pango/Fontconfig/libsoup/Vulkan 等共享库；不能据此声称旧发行版可运行。
 
 测试密钥只用于临时测试环境，不用于生产。Actionlint 和 `git diff --check` 均通过。
 

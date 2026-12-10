@@ -91,6 +91,7 @@ class PackagePluginSdkTest(unittest.TestCase):
                         metadata["android"] = {"abi": "arm64-v8a", "ndk_version": "29.0.14206865",
                                                "platform": "android-23", "stl": "c++_shared"}
                     self.assertEqual(files, expected)
+                    self.assertTrue({"freeide_editor.h", "freeide_settings_page.h", "freeide_status_bar.h"} <= files)
                     self.assertEqual(json.loads(sdk_zip.read(f"{prefix}/sdk.json")), metadata)
 
         self.write(sdk_root / sdk.ANDROID_FILES[-1], "")

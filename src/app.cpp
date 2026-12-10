@@ -7,6 +7,8 @@
 #include "app_resources.h"
 #include "appearance.h"
 #include "settings.h"
+#include "editor_plugins.h"
+#include "status_bar.h"
 #include "workbench.h"
 
 using namespace huxerui;
@@ -315,12 +317,51 @@ View SourceEditorPane(ce::EditorController editor, SourceEditorOptions options) 
     });
   }
 
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+  const auto editor_service = UseService<EditorPluginService>();
+  const auto plugins = editor_service->plugins;
+  const auto editor_focused = UseState(false);
+  const auto mount = UseState(std::shared_ptr<EditorPluginMount>{});
+  const auto plugin_key_revision = UseState(std::uint64_t{0});
+  const bool plugin_available = plugins && plugins->ready.Get() &&
+      plugins->package_work.Get() != FilePlugins::PackageWork::Changing &&
+      plugins->package_work.Get() != FilePlugins::PackageWork::Installing;
+  const auto plugin_revision = plugins ? plugins->revision.Get() : 0;
+  Lifecycle([=] {
+    if (!plugin_available) {
+      if (mount.Get()) mount.Get()->Detach();
+      mount = nullptr;
+    } else if (ready.Get() && !mount.Get()) {
+      mount = std::make_shared<EditorPluginMount>(plugins, editor);
+    }
+  }, ready.Get(), plugin_available, plugin_revision, editor);
+  Lifecycle([mount] {
+    return [mount] { if (mount.Get()) mount.Get()->Detach(); };
+  });
+  Lifecycle([=] {
+    if (editor_focused.Get() && options.active && options.available && !showing_find) {
+      editor_service->focused_editor_key = [=](const KeyEvent& event) {
+        if (!mount.Get()) return false;
+        const bool handled = mount.Get()->HandleKey(event);
+        plugin_key_revision = plugin_key_revision.Get() + 1;
+        return handled;
+      };
+      return std::function<void()>([editor_service] { editor_service->focused_editor_key = {}; });
+    }
+    return std::function<void()>([] {});
+  }, editor_focused.Get(), options.active, options.available, showing_find);
+
+#endif
   ce::EditorOptions editor_options;
   editor_options.document = options.document;
   const auto& preferences = settings->Get().editor;
   editor_options.settings.editor_text_size = static_cast<float>(preferences.text_size);
   editor_options.settings.font_family = CodeFontFamily(preferences);
   editor_options.settings.read_only = options.read_only;
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+  editor_options.settings.text_input_enabled = !mount.Get() || mount.Get()->TextInputEnabled();
+  (void)plugin_key_revision.Get();
+#endif
   editor_options.theme = ce::EditorTheme::FromThemeSpec(theme);
   const auto language = UseState(std::shared_ptr<const ce::LanguageConfiguration>{});
   const auto highlighter = UseState(std::shared_ptr<SourceHighlighter>{});
@@ -340,18 +381,45 @@ View SourceEditorPane(ce::EditorController editor, SourceEditorOptions options) 
         Enabled(options.available && !options.read_only && enabled), Tooltip(label), Frame{.min_height = 40.0F});
   };
   const auto position = cursor.Get();
+  std::vector<StatusBarEntry> status_items{
+      {.id="freeide.language", .text=id, .tooltip="File format / language", .right=true},
+      {.id="freeide.position", .text=std::to_string(position.line+1)+":"+std::to_string(position.column+1),
+       .tooltip="Line : column", .right=true},
+  };
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+  if (const auto instance=mount.Get()) for (const auto& item:instance->StatusItems()) {
+    status_items.push_back({item.id,item.text,item.tooltip,item.icon,
+        item.side==freeide::plugins::StatusBarSide::Right,item.priority,item.enabled,item.activate});
+  }
+#endif
   return Column {
     Row {
       tool(app::images::undo, l10n::undo, editor.CanUndo(), [editor] { editor.Undo(); }),
       tool(app::images::redo, l10n::redo, editor.CanRedo(), [editor] { editor.Redo(); }),
       Spacer().With(Grow()),
-      Text(id + "  " + std::to_string(position.line + 1) + ":" + std::to_string(position.column + 1),
-           TextRole::Label).With(Padding(EdgeInsets::Symmetric(10.0F, 0.0F))),
+
     }.With(Background(theme.colors.surface), CrossAlign(CrossAxisAlignment::Center)),
     Divider(),
     find_bar,
     ce::CodeEditor(editor, std::move(editor_options))
-        .On<ce::EditorEvents::DocumentLoaded>([ready] { ready = true; })
+        .On<ce::EditorEvents::DocumentLoaded>([=] {
+          ready = true;
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+          if (mount.Get()) mount.Get()->Detach();
+          mount = plugin_available ? std::make_shared<EditorPluginMount>(plugins, editor) : nullptr;
+#endif
+        })
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+        .On<ViewEvents::FocusChanged>([editor_focused](bool focused) { editor_focused = focused; })
+        .On<ViewEvents::KeyIntercept>([=](const KeyEvent& event) {
+          if (const auto instance = mount.Get(); instance && options.active && options.available) {
+            const bool handled = instance->HandleKey(event);
+            plugin_key_revision = plugin_key_revision.Get() + 1;
+            return handled;
+          }
+          return false;
+        })
+#endif
         .On<ce::EditorEvents::TextChanged>([=](const ce::TextChangedEvent&) {
           if (const auto document = editor.GetDocument()) options.changed(document->GetText());
           ++revision;
@@ -360,6 +428,7 @@ View SourceEditorPane(ce::EditorController editor, SourceEditorOptions options) 
         .With(options.focus, Grow(), Enabled(options.available),
               Semantics{.role = SemanticRole::TextField, .label = l10n::document_editor,
                         .value = options.document.GetText(), .identifier = "article-editor"}).Key("source-editor"),
+    EditorStatusBar(std::move(status_items)),
   }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(theme.colors.background));
 }
 
@@ -369,15 +438,23 @@ View App() {
   const auto& settings = UseService<folio::SettingsStore>()->Get();
   const auto brightness = settings.theme == folio::system_theme ? UseSystemThemeBrightness() : ThemeBrightness::Light;
   const auto dispatch = UseState(folio::WorkbenchKeyHandler{});
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+  const auto editor_service = UseService<folio::EditorPluginService>();
+#endif
   // The application root receives keys even when no child control owns focus.
   return Stack {
     Theme(folio::FolioTheme(folio::ResolveTheme(settings.theme, brightness), settings.ui_font_percent), folio::Workbench(dispatch)),
-  }.On<ViewEvents::KeyIntercept>([dispatch](const KeyEvent& event) {
+  }.On<ViewEvents::KeyIntercept>([=](const KeyEvent& event) {
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+    if (event.key == Key::R && event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta &&
+        editor_service->focused_editor_key && editor_service->focused_editor_key(event)) return true;
+#endif
     const auto& handler = dispatch.Get();
     return handler && handler(event);
   });
 }
 
+#ifndef FREEIDE_UI_TEST
 const Application application{
     App,
     {
@@ -387,3 +464,4 @@ const Application application{
         .window_hooks = {folio::InstallWorkbench},
     }
 };
+#endif

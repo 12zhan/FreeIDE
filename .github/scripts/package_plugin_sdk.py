@@ -18,6 +18,9 @@ ANDROID_ABI = "arm64-v8a"
 SDK_FILES = (
     "cpp-abi.txt",
     "freeide_contract_identity.h",
+    "freeide_editor.h",
+    "freeide_status_bar.h",
+    "freeide_settings_page.h",
     "freeide_file_handler.h",
     "freeide_icon_theme.h",
     "freeide_project.h",

@@ -113,6 +113,41 @@ void UiFontScaleFlow(const File& directory, const std::shared_ptr<PlatformResour
 #endif
 }
 
+void StatusBarSettingsFlow(const std::shared_ptr<PlatformResources>& resources) {
+  std::shared_ptr<SettingsStore> store;
+  const Application app(SettingsFixture, {.show_debug_overlay = false,
+      .application_hooks = {[&](ApplicationContext& context) {
+        store = std::make_shared<SettingsStore>(std::nullopt);
+        auto settings = store->Get();
+        settings.status_bar.positions["plugin.sample/item"] = "hidden";
+        store->Set(std::move(settings));
+        context.Provide(store);
+      }}});
+  UiTest ui(app, {.viewport = {1000, 760}, .resource_provider = resources});
+  ui.Find(UiSelector::Text("Open settings")).Tap();
+  ui.Pump(300ms);
+  const auto tab = ui.FindSemantics(UiSemanticSelector::AllOf(
+      UiSemanticSelector::Role(SemanticRole::Tab), UiSemanticSelector::Label("Status bar"))).One();
+  ui.TapAt(Center(tab.bounds));
+  Check(ui.Find(UiSelector::Key("status-bar-options")).Exists(), "Settings navigation opens the Status bar page");
+  ui.FindSemantics(UiSemanticSelector::Identifier("status-bar-left-limit"))
+      .PerformSemanticAction({SemanticActionKind::SetValue, 0.0});
+  ui.FindSemantics(UiSemanticSelector::Identifier("status-bar-right-limit"))
+      .PerformSemanticAction({SemanticActionKind::SetValue, 12.0});
+  Check(store->Get().status_bar.left_limit == 0 && store->Get().status_bar.right_limit == 12,
+        "Status bar displayed counts include all-overflow zero and the maximum twelve");
+  Check(ui.Find(UiSelector::Text("plugin.sample/item")).Exists(), "The page lists persisted qualified item overrides");
+  ui.Find(UiSelector::Text("Left")).Tap();
+  Check(store->Get().status_bar.positions.at("plugin.sample/item") == "left", "An override can move to the left");
+  ui.Find(UiSelector::Text("Right")).Tap();
+  Check(store->Get().status_bar.positions.at("plugin.sample/item") == "right", "An override can move to the right");
+  ui.Find(UiSelector::Text("Hidden")).Tap();
+  Check(store->Get().status_bar.positions.at("plugin.sample/item") == "hidden", "An override can hide its item");
+  ui.Find(UiSelector::Text("Reset")).Tap();
+  Check(store->Get().status_bar.positions.empty() && ui.Find(UiSelector::Text("No item position overrides.")).Exists(),
+        "Reset removes the override without adding registered defaults");
+}
+
 void SettingsFlow(Size viewport, std::optional<File> directory, bool compact,
                   const std::shared_ptr<PlatformResources>& resources) {
   const Application app(SettingsFixture, {
@@ -179,6 +214,48 @@ void SettingsFlow(Size viewport, std::optional<File> directory, bool compact,
       return stored.Succeeded() && stored.Value() == "theme=ember\ntext_size=19\n";
     });
   }
+}
+
+void StatusBarSettingsPersistence(const File& directory) {
+  const Application app([]() -> View { return Text(""); }, {
+      .application_hooks = {[&](ApplicationContext&) {
+        SettingsStore store(directory);
+        auto settings = store.Get();
+        settings.theme = "ember";
+        settings.editor.text_size = 19;
+        settings.status_bar = {.left_limit = 0, .right_limit = 12,
+            .positions = {{"plugin.sample/item", "left"}, {"folio.cursor", "right"}, {"plugin.sample/hidden", "hidden"}}};
+        store.Set(settings);
+        Check(!store.SaveFailed() && SettingsStore(directory).Get() == settings,
+              "Status bar preferences round-trip while preserving existing editor and theme settings");
+        settings.status_bar.left_limit = -8;
+        settings.status_bar.right_limit = 90;
+        settings.status_bar.positions[""] = "left";
+        settings.status_bar.positions[std::string(257, 'x')] = "right";
+        settings.status_bar.positions["bad\nitem"] = "hidden";
+        settings.status_bar.positions["plugin.sample/invalid"] = "center";
+        store.Set(settings);
+        const auto normalized = store.Get();
+        Check(normalized.status_bar.left_limit == 0 && normalized.status_bar.right_limit == 12 &&
+                  normalized.status_bar.positions.size() == 3 && SettingsStore(directory).Get() == normalized,
+              "Set clamps displayed counts and rejects invalid override keys and sides before saving");
+        Check(directory.Child("settings.cfg").WriteString(
+            "theme=lilac\ntext_size=14\nstatus_bar={\"left_limit\":-99,\"right_limit\":18446744073709551615,"
+            "\"positions\":{\"plugin.good/item\":\"right\",\"\":\"left\",\"bad\\nitem\":\"hidden\","
+            "\"plugin.bad/item\":\"center\",\"plugin.number/item\":42}}\n"), "Write malformed status bar preferences");
+        const auto loaded = SettingsStore(directory).Get();
+        Check(loaded.theme == "lilac" && loaded.editor.text_size == 14 && loaded.status_bar.left_limit == 0 &&
+                  loaded.status_bar.right_limit == 12 && loaded.status_bar.positions ==
+                      std::map<std::string, std::string>{{"plugin.good/item", "right"}},
+              "Load clamps extreme limits and keeps only valid string position overrides");
+        Check(directory.Child("settings.cfg").WriteString(
+            "theme=ember\nstatus_bar={broken\ntext_size=19\n"), "Write invalid status bar JSON");
+        const auto damaged = SettingsStore(directory).Get();
+        Check(damaged.theme == "ember" && damaged.editor.text_size == 19 && damaged.status_bar == StatusBarSettings{},
+              "Invalid status bar JSON falls back to defaults without losing surrounding preferences");
+      }},
+  });
+  UiTest ui(app);
 }
 
 void CodeSettingsPersistence(const File& directory) {
@@ -632,6 +709,7 @@ int main(int argc, char** argv) {
           "Write legacy preferences");
     CheckLoaded(legacy, {.theme = "lilac", .editor = {.text_size = 14}});
     UiFontScaleFlow(directory.Child("ui-font"), resources);
+    StatusBarSettingsFlow(resources);
     SettingsFlow({1060.0F, 500.0F}, std::nullopt, false, resources);
     SettingsFlow({360.0F, 600.0F}, directory, true, resources);
     CheckLoaded(directory, {.theme = "ember", .editor = {.text_size = 19}});
@@ -644,6 +722,7 @@ int main(int argc, char** argv) {
 #if !defined(__EMSCRIPTEN__)
     SettingsSurviveQuit(directory);
     CodeSettingsPersistence(directory.Child("code-settings"));
+    StatusBarSettingsPersistence(directory.Child("status-bar-settings"));
 #endif
     Check(directory.Child("settings.cfg").WriteString("theme=unknown\ntext_size=19\nreading_width=0\n"),
           "Write invalid preferences");

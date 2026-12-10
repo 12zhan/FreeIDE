@@ -27,6 +27,7 @@
 #include "drop_feedback.h"
 #include "file_open.h"
 #include "file_plugins.h"
+#include "editor_plugins.h"
 #ifdef FREEIDE_HAS_PLUGINKIT
 #include "fpk_archive.h"
 #include "project_panel_layout.h"
@@ -1831,7 +1832,11 @@ PluginPackagePreview ReadPluginPreview(const fpk::Archive& archive, std::string 
   for (const auto& extension : extensions) {
     const auto point = extension.at("point").get<std::string>();
     if (point != freeide::plugins::SidePanels.id && point != freeide::plugins::IconThemes.id &&
-        point != freeide::plugins::FileHandlers.id) {
+        point != freeide::plugins::FileHandlers.id
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+        && point != freeide::plugins::EditorExtensions.id && point != freeide::plugins::SettingsPages.id
+#endif
+        ) {
       throw std::runtime_error("Unsupported extension point in plugin manifest");
     }
     preview.extensions.push_back(point);
@@ -1980,6 +1985,17 @@ void WorkbenchActions::ShowSettings(std::string page) const {
 #ifdef FREEIDE_HAS_PLUGINKIT
   extra.push_back({"plugins-options", l10n::plugins_title, {l10n::plugins_install, "Material Icon Theme", "PluginKit"},
       [actions = *this](DialogContext context) { return PluginsPage(context, actions); }, true});
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+  if (const auto plugins = folio->file_plugins) {
+    for (const auto& metadata : plugins->SettingsPages()) {
+      std::vector<StringVariant> keywords;
+      keywords.reserve(metadata.keywords.size());
+      for (const auto& keyword : metadata.keywords) keywords.emplace_back(keyword);
+      extra.push_back({metadata.id, metadata.title, std::move(keywords),
+          [plugins, id = metadata.id](DialogContext) { return PluginSettingsContent(plugins, id); }});
+    }
+  }
+#endif
 #endif
   dialog.Show(SettingsDialog, std::move(extra), std::move(page));
 }
@@ -3766,6 +3782,9 @@ void InstallFolioWithWorkspace(ApplicationContext& context, std::shared_ptr<Work
 void InstallWorkbench(WindowContext& context) {
   InstallBrowser(context);
   const auto folio = UseService<FolioState>();
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+  context.Provide(std::make_shared<EditorPluginService>(EditorPluginService{folio->file_plugins, {}}));
+#endif
   auto workspace = std::exchange(folio->installing_detached, {});
   if (!workspace) workspace = std::make_shared<Workspace>();
   if (auto record = std::exchange(folio->installing, std::nullopt)) {

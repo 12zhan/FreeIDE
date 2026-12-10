@@ -61,7 +61,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             clang-19 pkg-config ninja-build libgtk-4-dev libepoxy-dev libsoup-3.0-dev \
-            libpango1.0-dev libfontconfig-dev xvfb
+            libpango1.0-dev libfontconfig-dev libssl-dev xvfb
 
       - uses: mcpp-community/setup-mcpp@v1.0.1
         with:
@@ -78,7 +78,8 @@ jobs:
           cmake -S . -B build-tests -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DHUXERUI_HOME="$HUXERUI_HOME" \
-            -DFREEIDE_BUILD_TESTS=ON
+            -DFREEIDE_BUILD_TESTS=ON \
+            -DFREEIDE_ENABLE_DESKTOP_PLUGINS=ON
           cmake --build build-tests --parallel
 
       - name: Run CTest suite

@@ -44,11 +44,12 @@ set(CPACK_PACKAGE_DESCRIPTION "FreeIDE code editor")
 set(CPACK_PACKAGING_INSTALL_PREFIX "/")
 set(CPACK_PACKAGE_RELOCATABLE OFF)
 set(CPACK_PACKAGE_CONTACT "FreeIDE contributors")
-set(CPACK_DEBIAN_PACKAGE_DEPENDS "libgtk-4-1 (>= 4.14), librsvg2-common")
+# Skia loads GLES dynamically; ELF dependency scanning cannot infer this library.
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "libgtk-4-1 (>= 4.14), librsvg2-common, libgles2")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_DEBIAN_PACKAGE_RELEASE "1")
 set(CPACK_RPM_PACKAGE_RELEASE "1")
-set(CPACK_RPM_PACKAGE_REQUIRES "gtk4 >= 4.14")
+set(CPACK_RPM_PACKAGE_REQUIRES "gtk4 >= 4.14, libGLESv2.so.2()(64bit)")
 set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
         /usr/share/applications /usr/share/icons /usr/share/icons/hicolor
         /usr/share/icons/hicolor/scalable /usr/share/icons/hicolor/scalable/apps)

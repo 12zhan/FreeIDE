@@ -33,6 +33,7 @@
 #include "plugin_install_ui.h"
 #include "web_url.h"
 #include <freeide_file_handler.h>
+#include <huxerui/pluginkit/plugin.h>
 #include <nlohmann/json.hpp>
 #endif
 #include "labels.h"
@@ -1812,7 +1813,8 @@ Task<std::vector<std::uint8_t>> ReadPluginArchive(FileReference file, std::strin
 }
 
 PluginPackagePreview ReadPluginPreview(const fpk::Archive& archive, std::string filename) {
-  const auto manifest = nlohmann::json::parse(archive.Manifest());
+  const auto manifest = nlohmann::json::parse(archive.ManifestForHost(
+      FREEIDE_PLUGIN_TARGET, huxerui::pluginkit::detail::CppAbi));
   const auto id = manifest.at("id").get<std::string>();
   const auto version = manifest.at("version").get<std::string>();
   if (manifest.at("schema_version") != 1 || !freeide::plugins::detail::IsIdentity(id) ||
@@ -1859,7 +1861,8 @@ Task<void> InstallPluginArchive(std::shared_ptr<FilePlugins> plugins, std::share
       auto last_update = std::chrono::steady_clock::time_point{};
       const auto path = directory.Path();
       const auto utf8 = std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size());
-      return input->Extract(std::filesystem::path(utf8), [&](const fpk::Progress& update) {
+      return input->ExtractForHost(std::filesystem::path(utf8), FREEIDE_PLUGIN_TARGET,
+                                   huxerui::pluginkit::detail::CppAbi, [&](const fpk::Progress& update) {
         const auto now = std::chrono::steady_clock::now();
         if (update.files_done != update.files_total && now - last_update < 80ms) return;
         last_update = now;

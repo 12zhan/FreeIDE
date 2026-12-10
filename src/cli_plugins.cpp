@@ -13,6 +13,7 @@
 #include <stdexcept>
 
 #include <huxerui/app.h>
+#include <huxerui/pluginkit/plugin.h>
 
 #include "file_plugins.h"
 #include "fpk_archive.h"
@@ -106,7 +107,8 @@ Task<void> RunCommand(Command command, std::string operand, std::ostream& out, b
 
   const auto archive = ReadLocalArchive(std::filesystem::path(std::u8string(operand.begin(), operand.end())));
   const auto root_path = directories.temporary_directory.Path();
-  const auto staged = archive.Extract(std::filesystem::path(std::u8string(root_path.begin(), root_path.end())));
+  const auto staged = archive.ExtractForHost(std::filesystem::path(std::u8string(root_path.begin(), root_path.end())),
+                                             FREEIDE_PLUGIN_TARGET, hpk::detail::CppAbi);
   const File directory(staged.Path().u8string());
   const auto package = InspectFilePlugin(directory);
   const auto existing = std::ranges::find_if(installed, [&](const auto& entry) { return entry.package.id == package.id; });

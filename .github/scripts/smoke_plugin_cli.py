@@ -1,6 +1,7 @@
 """Exercise the packaged Windows CLI with a locally built example on a fresh CI runner."""
 
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -50,17 +51,34 @@ def build_fixtures(directory):
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["id"] == EXAMPLE
     version = manifest["version"]
+    legacy = directory / "legacy.fpk"
+    manifest_path.write_text(json.dumps(dict(manifest, id=EXAMPLE + ".legacy")) + "\n", encoding="utf-8")
+    subprocess.run([sys.executable, str(packer), str(package), str(legacy)], check=True)
+    manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+
+    # A non-host variant must never be selected or loaded on Windows.
+    foreign = directory / "foreign-package"
+    shutil.copytree(package, foreign)
+    foreign_manifest = dict(manifest, target="android-arm64-v8a", cpp_abi="foreign-test-abi")
+    (foreign / "plugin.json").write_text(json.dumps(foreign_manifest) + "\n", encoding="utf-8")
+    (foreign / "plugin.dll").unlink()
+    (foreign / "plugin.so").write_bytes(b"foreign module must not be loaded")
+    no_match = directory / "foreign-only.fpk"
+    subprocess.run([sys.executable, str(packer), str(foreign), str(no_match)], check=True)
+
     initial = directory / "侧面板.FPK"
-    subprocess.run([sys.executable, str(packer), str(package), str(initial)], check=True)
+    subprocess.run([sys.executable, str(packer), "combine", str(initial), str(package), str(foreign)], check=True)
 
     # The example's binary exports extension factories. Its version is manifest metadata.
     major, minor, patch = map(int, version.split("."))
     update_version = f"{major}.{minor}.{patch + 1}"
     manifest["version"] = update_version
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False) + "\n", encoding="utf-8")
+    foreign_manifest["version"] = update_version
+    (foreign / "plugin.json").write_text(json.dumps(foreign_manifest) + "\n", encoding="utf-8")
     update = directory / "侧面板 update.fpk"
-    subprocess.run([sys.executable, str(packer), str(package), str(update)], check=True)
-    return str(initial), version, str(update), update_version
+    subprocess.run([sys.executable, str(packer), "combine", str(update), str(package), str(foreign)], check=True)
+    return str(initial), version, str(update), update_version, str(legacy), str(no_match)
 
 
 def main():
@@ -80,12 +98,14 @@ def main():
 
     with tempfile.TemporaryDirectory() as directory:
         directory = Path(directory)
-        initial, version, update, update_version = build_fixtures(directory)
+        initial, version, update, update_version, legacy, no_match = build_fixtures(directory)
         assert EXAMPLE not in command(executable, "plugin", "list")
+        command(executable, "plugin", "install", no_match, "--yes", expected_code=1)
         command(executable, "plugin", "update", update, "--yes", expected_code=1)
         command(executable, "plugin", "install", initial, expected_code=2)
         assert EXAMPLE not in command(executable, "plugin", "list")
         assert command(executable, "plugin", "install", initial, "--yes").strip() == f"{EXAMPLE}\t{version}"
+        assert command(executable, "plugin", "install", legacy, "--yes").strip() == f"{EXAMPLE}.legacy\t{version}"
         installed = f"{EXAMPLE}\t{version}\tenabled"
         assert installed in command(executable, "plugin", "list").splitlines()
 

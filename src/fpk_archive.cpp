@@ -3,6 +3,7 @@
 
 #ifdef FREEIDE_HAS_PLUGINKIT
 #include <miniz.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -155,6 +157,97 @@ void CheckPath(std::string_view name) {
 
 bool IsPluginModule(std::string_view path) {
   return path == "plugin.dll" || path == "plugin.so" || path == "plugin.dylib";
+}
+
+std::string_view ModuleForTarget(std::string_view target) {
+  // Exact vocabulary from the pinned PluginKit InspectPackageForTarget.
+  if (target == "windows-x86_64-msvc") return "plugin.dll";
+  if (target == "macos-arm64" || target == "macos-x86_64") return "plugin.dylib";
+  if (target == "linux-x86_64-gnu" || target == "linux-aarch64-gnu" ||
+      target == "android-arm64-v8a" || target == "android-x86_64") return "plugin.so";
+  Fail("unsupported package target: " + std::string(target));
+}
+
+bool IsModulePath(std::string_view path) {
+  return path.starts_with("modules/");
+}
+
+using Json = nlohmann::json;
+
+struct ParsedManifest {
+  Json value;
+  bool duplicate = false;
+  bool schema2 = false;
+  bool invalid = false;
+};
+
+ParsedManifest ParseManifest(std::string_view text, bool strict) {
+  ParsedManifest result;
+  std::vector<std::set<std::string>> keys;
+  std::string root_key;
+  try {
+    result.value = Json::parse(text, [&](int depth, Json::parse_event_t event, Json& value) {
+      if (depth == 1 && event == Json::parse_event_t::key) root_key = value.get<std::string>();
+      if (depth == 1 && event == Json::parse_event_t::value && root_key == "schema_version" && value == 2) {
+        result.schema2 = true;
+      }
+      if (depth > 16) Fail("manifest JSON exceeds the nesting limit");
+      if (event == Json::parse_event_t::object_start) keys.emplace_back();
+      else if (event == Json::parse_event_t::object_end) keys.pop_back();
+      else if (event == Json::parse_event_t::key && !keys.back().insert(value.get<std::string>()).second) {
+        result.duplicate = true;
+      }
+      return true;
+    });
+  } catch (const Json::exception& error) {
+    if (strict) Fail("invalid manifest JSON: " + std::string(error.what()));
+    result.value = Json();
+    result.invalid = true;
+  } catch (const std::runtime_error&) {
+    if (strict) throw;
+    result.value = Json();
+    result.invalid = true;
+  }
+  return result;
+}
+
+bool ValidId(const Json& value) {
+  if (!value.is_string()) return false;
+  const auto& text = value.get_ref<const std::string&>();
+  const auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
+  return !text.empty() && text.size() <= 128 && alnum(text.front()) &&
+      std::ranges::all_of(text, [&](char c) { return alnum(c) || c == '.' || c == '_' || c == '-'; });
+}
+
+void CheckAbi(std::string_view abi) {
+  if (abi.empty() || abi.size() > 256 || !std::ranges::all_of(abi, [](unsigned char c) { return c >= 0x20 && c <= 0x7e; })) {
+    Fail("invalid C++ ABI identity");
+  }
+}
+
+void CheckCommonManifest(const Json& root) {
+  if (!root.contains("id") || !ValidId(root["id"]) || !root.contains("version") || !ValidId(root["version"])) {
+    Fail("invalid plugin identity");
+  }
+  const auto modes = root.find("execution_modes");
+  if (modes == root.end() || !modes->is_array() || modes->empty() || modes->size() > 2) Fail("invalid execution mode list");
+  std::set<std::string> seen;
+  for (const auto& mode : *modes) {
+    if (!mode.is_string() || (mode != "in_process" && mode != "worker_process") ||
+        !seen.insert(mode.get<std::string>()).second) Fail("invalid or duplicate execution mode");
+  }
+  const auto extensions = root.find("extensions");
+  if (extensions == root.end() || !extensions->is_array() || extensions->empty() || extensions->size() > 256) {
+    Fail("invalid extension list");
+  }
+  for (const auto& extension : *extensions) {
+    if (!extension.is_object() || !extension.contains("point") || !ValidId(extension["point"]) ||
+        extension.size() != (extension.contains("metadata") ? 2u : 1u) ||
+        (extension.contains("metadata") && !extension["metadata"].is_object())) Fail("invalid extension declaration");
+  }
+  // PluginKit remains responsible for the setting declarations and resource
+  // resolution; keep the common schema intact for its existing validator.
+  if (root.contains("settings") && !root["settings"].is_array()) Fail("invalid settings declaration list");
 }
 
 bool IsPackagePath(std::string_view path, bool directory) {
@@ -396,8 +489,10 @@ Archive Archive::Read(std::vector<std::uint8_t> bytes) {
     const auto path = name.ends_with('/') ? name.substr(0, name.size() - 1) : name;
     CheckPath(path);
     RegisterPath(paths, path, directory);
-    if (!IsPackagePath(path, directory)) Fail("unexpected plugin entry: " + std::string(path));
-    const auto file_limit = IsPluginModule(path) ? kMaxModuleBytes : kMaxFileBytes;
+    if (!IsPackagePath(path, directory) && path != "modules" && !IsModulePath(path)) {
+      Fail("unexpected plugin entry: " + std::string(path));
+    }
+    const auto file_limit = IsPluginModule(path) || IsModulePath(path) ? kMaxModuleBytes : kMaxFileBytes;
     if (stat.m_uncomp_size > file_limit || stat.m_uncomp_size > kMaxExtractedBytes - archive.unpacked_bytes_) {
       Fail("uncompressed size exceeds the limit");
     }
@@ -425,14 +520,144 @@ Archive Archive::Read(std::vector<std::uint8_t> bytes) {
   if (!mz_zip_reader_extract_to_mem(zip, *manifest, archive.manifest_.data(), archive.manifest_.size(), 0)) {
     Fail("could not read plugin.json: " + reader.Error());
   }
+  auto parsed = ParseManifest(archive.manifest_, false);
+  const auto& root = parsed.value;
+  archive.multi_platform_ = parsed.schema2 || (root.is_object() && root.contains("schema_version") && root["schema_version"] == 2);
+  if (archive.multi_platform_) {
+    if (parsed.invalid || !root.is_object()) Fail("invalid schema-2 manifest JSON");
+    if (parsed.duplicate) Fail("duplicate manifest JSON key");
+    if (!root["schema_version"].is_number_integer()) Fail("invalid schema version");
+    for (const auto& [key, value] : root.items()) {
+      if (key != "schema_version" && key != "id" && key != "version" && key != "execution_modes" &&
+          key != "extensions" && key != "settings" && key != "artifacts") Fail("unexpected schema-2 field: " + key);
+    }
+    CheckCommonManifest(root);
+    const auto artifacts = root.find("artifacts");
+    if (artifacts == root.end() || !artifacts->is_array() || artifacts->empty() || artifacts->size() > 64) {
+      Fail("expected between 1 and 64 artifacts");
+    }
+    std::set<std::pair<std::string, std::string>> selectors;
+    std::set<std::string> modules;
+    for (const auto& artifact : *artifacts) {
+      if (!artifact.is_object() || artifact.size() != 3 || !artifact.contains("target") || !artifact["target"].is_string() ||
+          !artifact.contains("cpp_abi") || !artifact["cpp_abi"].is_string() ||
+          !artifact.contains("module") || !artifact["module"].is_string()) Fail("invalid artifact declaration");
+      Artifact item{artifact["target"].get<std::string>(), artifact["cpp_abi"].get<std::string>(), artifact["module"].get<std::string>()};
+      const auto module_name = ModuleForTarget(item.target);
+      CheckAbi(item.cpp_abi);
+      CheckPath(item.module);
+      if (!IsModulePath(item.module) || item.module.substr(8).find('/') == std::string::npos ||
+          item.module.substr(item.module.rfind('/') + 1) != module_name) Fail("invalid artifact module path or suffix");
+      std::string folded;
+      std::ranges::transform(item.module, std::back_inserter(folded), LowerAscii);
+      if (!selectors.emplace(item.target, item.cpp_abi).second || !modules.insert(folded).second) {
+        Fail("duplicate or ambiguous artifact selection");
+      }
+      const auto entry = std::ranges::find(archive.entries_, item.module, &Entry::name);
+      if (entry == archive.entries_.end() || entry->directory || entry->size == 0 || entry->size > kMaxModuleBytes) {
+        Fail("missing, empty or invalid artifact module: " + item.module);
+      }
+      archive.artifacts_.push_back(std::move(item));
+    }
+    auto common = root;
+    common.erase("artifacts");
+    common["schema_version"] = 1;
+    archive.common_manifest_ = common.dump();
+    for (const auto& entry : archive.entries_) {
+      if (IsPluginModule(entry.name)) Fail("schema-2 packages cannot contain a root native module");
+      if (entry.name == "modules" || IsModulePath(entry.name)) {
+        const bool listed = std::ranges::any_of(archive.artifacts_, [&](const Artifact& item) {
+          return entry.directory ? item.module.starts_with(entry.name + '/') : item.module == entry.name;
+        });
+        if (!listed) Fail("unlisted artifact module or directory: " + entry.name);
+      }
+    }
+  } else {
+    for (const auto& entry : archive.entries_) {
+      if (!IsPackagePath(entry.name, entry.directory)) Fail("unexpected legacy plugin entry: " + entry.name);
+    }
+  }
   return archive;
 }
 
+const Archive::Artifact& Archive::Select(std::string_view target, std::string_view cpp_abi) const {
+  (void)ModuleForTarget(target);
+  CheckAbi(cpp_abi);
+  const Artifact* selected = nullptr;
+  for (const auto& item : artifacts_) {
+    if (item.target == target && item.cpp_abi == cpp_abi) {
+      if (selected) Fail("ambiguous host artifact selection");
+      selected = &item;
+    }
+  }
+  if (!selected) Fail("no artifact matches the host target and C++ ABI");
+  return *selected;
+}
+
+std::string Archive::ManifestForHost(std::string_view target, std::string_view cpp_abi) const {
+  (void)ModuleForTarget(target);
+  CheckAbi(cpp_abi);
+  if (multi_platform_) {
+    const auto& selected = Select(target, cpp_abi);
+    auto root = ParseManifest(common_manifest_, true).value;
+    root["target"] = selected.target;
+    root["cpp_abi"] = selected.cpp_abi;
+    auto normalized = root.dump();
+    if (normalized.size() > kMaxManifestBytes) Fail("normalized manifest exceeds the size limit");
+    return normalized;
+  }
+  auto parsed = ParseManifest(manifest_, true);
+  const auto& root = parsed.value;
+  if (parsed.duplicate || !root.is_object() || !root.contains("schema_version") ||
+      !root["schema_version"].is_number_integer() || root["schema_version"] != 1 ||
+      !root.contains("target") || !root["target"].is_string() || root["target"].get<std::string>() != target ||
+      !root.contains("cpp_abi") || !root["cpp_abi"].is_string() || root["cpp_abi"].get<std::string>() != cpp_abi) {
+    Fail("legacy manifest does not match the host schema, target and C++ ABI");
+  }
+  // Preserve the exact legacy bytes used by the existing approval path.
+  return manifest_;
+}
+
 StagedPackage Archive::Extract(const fs::path& private_parent, const ProgressCallback& callback) const {
+  if (multi_platform_) Fail("schema-2 extraction requires an explicit host selector");
+  return ExtractSelected(private_parent, callback, nullptr, nullptr);
+}
+
+StagedPackage Archive::ExtractForHost(const fs::path& private_parent, std::string_view target,
+    std::string_view cpp_abi, const ProgressCallback& callback) const {
+  const auto manifest = ManifestForHost(target, cpp_abi);
+  return ExtractSelected(private_parent, callback, multi_platform_ ? &Select(target, cpp_abi) : nullptr,
+      multi_platform_ ? &manifest : nullptr);
+}
+
+StagedPackage Archive::ExtractSelected(const fs::path& private_parent, const ProgressCallback& callback,
+    const Artifact* artifact, const std::string* manifest) const {
   ZipReader reader(bytes_);
   StagedPackage stage(CreateStage(private_parent));
+  struct PlannedFile {
+    mz_uint index;
+    std::string name;
+    std::uint64_t size;
+    const std::string* contents;
+  };
+  std::vector<PlannedFile> files;
+  std::uint64_t total = 0;
   std::map<fs::path, PathType, PathLess> paths;
-  for (const auto& entry : entries_) RegisterPath(paths, entry.name, entry.directory);
+  for (mz_uint index = 0; index < entries_.size(); ++index) {
+    const auto& entry = entries_[index];
+    auto name = entry.name;
+    if (artifact && (name == "modules" || IsModulePath(name))) {
+      if (entry.directory || name != artifact->module) continue;
+      name = ModuleForTarget(artifact->target);
+    }
+    const auto* contents = manifest && name == "plugin.json" ? manifest : nullptr;
+    RegisterPath(paths, name, entry.directory);
+    if (!entry.directory) {
+      const auto size = contents ? contents->size() : entry.size;
+      total += size;
+      files.push_back({index, std::move(name), size, contents});
+    }
+  }
   for (const auto& [path, type] : paths) {
     // Parents sort before children. Exclusive creation rejects aliases that the
     // filesystem can resolve independently of its case comparison (e.g. DOS 8.3).
@@ -440,16 +665,16 @@ StagedPackage Archive::Extract(const fs::path& private_parent, const ProgressCal
       Fail("conflicting staged directory");
     }
   }
-  Progress progress{.path = {}, .files_done = 0, .files_total = files_, .bytes_done = 0, .bytes_total = unpacked_bytes_};
-  for (mz_uint index = 0; index < entries_.size(); ++index) {
-    const auto& entry = entries_[index];
-    if (entry.directory) continue;
+  Progress progress{.path = {}, .files_done = 0, .files_total = files.size(), .bytes_done = 0, .bytes_total = total};
+  for (const auto& entry : files) {
     progress.path = entry.name;
     if (callback) callback(progress);
     std::unique_ptr<std::FILE, CloseFile> file(CreateFileExclusive(stage.Path() / NativePath(entry.name)));
     if (!file) throw std::runtime_error("Could not create staged plugin file: " + entry.name);
     Output output{file.get(), progress, callback, entry.size};
-    const bool ok = mz_zip_reader_extract_to_callback(reader.Get(), index, WriteEntry, &output, 0) != 0;
+    const bool ok = entry.contents ?
+        WriteEntry(&output, 0, entry.contents->data(), entry.contents->size()) == entry.contents->size() :
+        mz_zip_reader_extract_to_callback(reader.Get(), entry.index, WriteEntry, &output, 0) != 0;
     if (output.error) std::rethrow_exception(output.error);
     if (!ok || output.written != entry.size) Fail("could not extract " + entry.name + ": " + reader.Error());
     if (std::fclose(file.release()) != 0) throw std::runtime_error("Could not close staged plugin file: " + entry.name);

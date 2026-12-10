@@ -450,8 +450,22 @@ int main(int argc, char** argv) {
       std::ifstream input(argv[i], std::ios::binary);
       Check(static_cast<bool>(input), "smoke-test archive missing");
       const auto archive = Archive::Read(Bytes(std::istreambuf_iterator<char>(input), {}));
-      const auto stage = archive.Extract(temp.root);
-      Check(ReadFile(stage.Path() / "plugin.json") == archive.Manifest(), "smoke-test manifest mismatch");
+      const auto root = Json::parse(archive.Manifest());
+      if (root.value("schema_version", 1) == 2) {
+        for (const auto& artifact : root.at("artifacts")) {
+          const auto target = artifact.at("target").get<std::string>();
+          const auto abi = artifact.at("cpp_abi").get<std::string>();
+          const auto selected = archive.ExtractForHost(temp.root, target, abi);
+          Check(ReadFile(selected.Path() / "plugin.json") == archive.ManifestForHost(target, abi),
+                "real multi-platform preview/staging mismatch");
+          Check(!fs::exists(selected.Path() / "modules"), "real multi-platform staged unselected modules");
+          Check(!ReadFile(selected.Path() / fs::path(artifact.at("module").get<std::string>()).filename()).empty(),
+                "real selected module missing");
+        }
+      } else {
+        const auto stage = archive.Extract(temp.root);
+        Check(ReadFile(stage.Path() / "plugin.json") == archive.Manifest(), "smoke-test manifest mismatch");
+      }
     }
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

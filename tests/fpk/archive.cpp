@@ -1,6 +1,7 @@
 #include "fpk_archive.h"
 
 #include <miniz.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <fstream>
@@ -224,6 +225,218 @@ void CheckInvalidPackages(const fs::path& parent) {
   Rejects("corrupt payload", [&] { (void)archive.Extract(parent); });
   Check(fs::is_empty(parent), "stage was not cleaned after corrupt payload");
 }
+using Json = nlohmann::json;
+constexpr std::string_view kWindows = "windows-x86_64-msvc";
+constexpr std::string_view kLinux = "linux-aarch64-gnu";
+constexpr std::string_view kAbi = "test-abi";
+
+Json MultiManifest() {
+  return {{"schema_version", 2}, {"id", "org.freeide.test"}, {"version", "1.0.0"},
+      {"execution_modes", {"in_process", "worker_process"}},
+      {"extensions", {{{"point", "org.freeide.test.extension"}, {"metadata", {{"label", "Shared"}}}}}},
+      {"settings", {{{"key", "enabled"}, {"type", "boolean"}, {"title", "Enabled"}, {"default", true}}}},
+      {"artifacts", {
+          {{"target", kWindows}, {"cpp_abi", kAbi}, {"module", "modules/windows/abi/plugin.dll"}},
+          {{"target", kLinux}, {"cpp_abi", kAbi}, {"module", "modules/linux/abi/plugin.so"}},
+          {{"target", kLinux}, {"cpp_abi", "other-abi"}, {"module", "modules/linux/other/plugin.so"}},
+          {{"target", "macos-arm64"}, {"cpp_abi", kAbi}, {"module", "modules/mac/plugin.dylib"}},
+          {{"target", "android-arm64-v8a"}, {"cpp_abi", kAbi}, {"module", "modules/android/plugin.so"}}}}};
+}
+
+std::vector<Member> MultiMembers(const Json& root) {
+  std::vector<Member> members{{"plugin.json", root.dump()}};
+  for (const auto& artifact : root.at("artifacts")) members.push_back({artifact.at("module"), artifact.at("target")});
+  members.push_back({"resources/raw/data.txt", "shared resources"});
+  members.push_back({"resources/empty/", {}, 0040755});
+  members.push_back({"LICENSE", "shared notice"});
+  members.push_back({"LICENSE.txt", "other notice"});
+  members.push_back({"LICENSE-Lib-PluginKit.txt", "upstream notice"});
+  return members;
+}
+
+void CheckMultiPlatform(const fs::path& parent) {
+  const auto source = MultiManifest();
+  auto bytes = Zip(MultiMembers(source));
+  const auto archive = Archive::Read(bytes);
+  // Later changes to the caller's input cannot replace approved contents.
+  std::ranges::fill(bytes, 0);
+  Check(fs::is_empty(parent), "schema-2 preview touched disk");
+  Check(Json::parse(archive.Manifest()) == source, "raw multi-platform manifest changed");
+  Rejects("selector-free schema-2 extraction", [&] { (void)archive.Extract(parent); });
+  for (const auto& artifact : source["artifacts"]) {
+    const auto target = artifact["target"].get<std::string>();
+    const auto abi = artifact["cpp_abi"].get<std::string>();
+    const auto normalized_text = archive.ManifestForHost(target, abi);
+    const auto normalized = Json::parse(normalized_text);
+    auto expected = source;
+    expected.erase("artifacts");
+    expected["schema_version"] = 1;
+    expected["target"] = target;
+    expected["cpp_abi"] = abi;
+    Check(normalized == expected, "selected manifest lost common metadata or selected identity");
+    const auto module = fs::path(artifact["module"].get<std::string>()).filename();
+    fs::path staged;
+    {
+      std::size_t done = 0;
+      std::uint64_t bytes_done = 0;
+      auto stage = archive.ExtractForHost(parent, target, abi, [&](const auto& progress) {
+        Check(progress.files_total == 6, "selected progress includes unselected artifacts");
+        Check(progress.files_done >= done && progress.bytes_done >= bytes_done, "selected progress order");
+        Check(!progress.path.starts_with("modules/"), "selected progress reports unmapped module");
+        done = progress.files_done;
+        bytes_done = progress.bytes_done;
+        if (done == progress.files_total) Check(bytes_done == progress.bytes_total, "selected byte total mismatch");
+      });
+      staged = stage.Path();
+      Check(ReadFile(staged / "plugin.json") == normalized_text, "approval/staging manifest mismatch");
+      Check(ReadFile(staged / module) == target, "selected module mapping mismatch");
+      Check(!fs::exists(staged / "modules"), "unselected artifacts staged");
+      for (const auto& other : {"plugin.dll", "plugin.so", "plugin.dylib"}) {
+        if (module != other) Check(!fs::exists(staged / other), "unselected root module staged");
+      }
+      Check(ReadFile(staged / "resources/raw/data.txt") == "shared resources", "shared resource changed");
+      Check(fs::is_directory(staged / "resources/empty"), "shared empty directory missing");
+      Check(ReadFile(staged / "LICENSE") == "shared notice", "shared notice changed");
+      Check(ReadFile(staged / "LICENSE.txt") == "other notice", "shared text notice changed");
+      Check(ReadFile(staged / "LICENSE-Lib-PluginKit.txt") == "upstream notice", "upstream notice changed");
+      Check(done == 6, "selected extraction incomplete");
+    }
+    Check(!fs::exists(staged), "selected stage survived RAII cleanup");
+  }
+  for (const auto& selector : std::vector<std::pair<std::string, std::string>>{
+      {std::string(kLinux), "absent"}, {"linux-x86_64-gnu", std::string(kAbi)},
+      {std::string(kWindows), "other-abi"}, {"unknown", std::string(kAbi)}, {std::string(kLinux), ""}}) {
+    Rejects("unmatched selector preview", [&] { (void)archive.ManifestForHost(selector.first, selector.second); });
+    Rejects("unmatched selector extraction", [&] { (void)archive.ExtractForHost(parent, selector.first, selector.second); });
+  }
+  // The full 64-artifact catalog remains bounded and selectors never default to
+  // the first platform or ABI. Exercise the remaining pinned target names too.
+  auto boundary = source;
+  boundary.erase("settings");
+  boundary["artifacts"] = Json::array();
+  for (int i = 0; i < 64; ++i) boundary["artifacts"].push_back({{"target", kLinux},
+      {"cpp_abi", "abi-" + std::to_string(i)}, {"module", "modules/a" + std::to_string(i) + "/plugin.so"}});
+  const auto maximum = Archive::Read(Zip(MultiMembers(boundary)));
+  const auto final = Json::parse(maximum.ManifestForHost(kLinux, "abi-63"));
+  Check(final["cpp_abi"] == "abi-63" && !final.contains("settings"), "max catalog selection/optional settings");
+  for (const auto target : {"macos-x86_64", "linux-x86_64-gnu", "android-x86_64"}) {
+    auto single = boundary;
+    single["artifacts"] = Json::array({{{"target", target}, {"cpp_abi", std::string(256, 'a')},
+        {"module", std::string("modules/single/") + (std::string_view(target).starts_with("macos") ? "plugin.dylib" : "plugin.so")}}});
+    const auto candidate = Archive::Read(Zip(MultiMembers(single)));
+    Check(Json::parse(candidate.ManifestForHost(target, std::string(256, 'a')))["target"] == target,
+        "known target or ABI boundary rejected");
+  }
+  Rejects("selected callback cancellation", [&] {
+    (void)archive.ExtractForHost(parent, kLinux, kAbi, [](const auto& progress) {
+      if (progress.bytes_done) throw std::runtime_error("cancel selected extraction");
+    });
+  });
+  Check(fs::is_empty(parent), "selection rejection/cancellation leaked staging");
+
+  auto legacy = source;
+  legacy.erase("artifacts");
+  legacy["schema_version"] = 1;
+  legacy["target"] = kWindows;
+  legacy["cpp_abi"] = kAbi;
+  const auto legacy_archive = Archive::Read(Zip({{"plugin.json", legacy.dump()}, {"plugin.dll", "legacy"}}));
+  Check(legacy_archive.ManifestForHost(kWindows, kAbi) == legacy_archive.Manifest(), "legacy preview bytes changed");
+  {
+    const auto stage = legacy_archive.ExtractForHost(parent, kWindows, kAbi);
+    Check(ReadFile(stage.Path() / "plugin.dll") == "legacy", "legacy selected extraction failed");
+  }
+  Rejects("legacy target mismatch", [&] { (void)legacy_archive.ManifestForHost(kLinux, kAbi); });
+  Rejects("legacy ABI mismatch", [&] { (void)legacy_archive.ExtractForHost(parent, kWindows, "other"); });
+  const auto arbitrary = Archive::Read(Zip({manifest}));
+  Rejects("legacy fixture has no selection identity", [&] { (void)arbitrary.ManifestForHost(kWindows, kAbi); });
+  // Read/Extract have always treated legacy manifest contents as opaque.
+  const auto opaque = Archive::Read(Zip({{"plugin.json", "not JSON"}}));
+  const auto stage = opaque.Extract(parent);
+  Check(ReadFile(stage.Path() / "plugin.json") == "not JSON", "opaque legacy compatibility changed");
+}
+
+void CheckHostileMultiPlatform(const fs::path& parent) {
+  const auto reject_root = [](std::string_view label, const auto& modify) {
+    auto root = MultiManifest();
+    modify(root);
+    Rejects(label, [&] { (void)Archive::Read(Zip(MultiMembers(root))); });
+  };
+  for (const auto key : {"target", "cpp_abi", "unknown", "provides"}) {
+    reject_root(key, [&](auto& root) { root[key] = "forbidden"; });
+  }
+  reject_root("no artifacts", [](auto& root) { root["artifacts"] = Json::array(); });
+  reject_root("too many artifacts", [](auto& root) {
+    root["artifacts"] = Json::array();
+    for (int i = 0; i < 65; ++i) root["artifacts"].push_back({{"target", kLinux}, {"cpp_abi", std::to_string(i)},
+        {"module", "modules/abi" + std::to_string(i) + "/plugin.so"}});
+  });
+  reject_root("unknown target", [](auto& root) { root["artifacts"][0]["target"] = "windows-arm64-msvc"; });
+  reject_root("wrong suffix", [](auto& root) { root["artifacts"][0]["module"] = "modules/windows/plugin.so"; });
+  reject_root("no module subdirectory", [](auto& root) { root["artifacts"][0]["module"] = "modules/plugin.dll"; });
+  reject_root("root module reference", [](auto& root) { root["artifacts"][0]["module"] = "plugin.dll"; });
+  for (const auto path : {"modules/../plugin.dll", "modules/CON/plugin.dll", "modules/a./plugin.dll",
+      "modules/a\\b/plugin.dll", "modules//plugin.dll", "/modules/windows/plugin.dll"}) {
+    reject_root(path, [&](auto& root) { root["artifacts"][0]["module"] = path; });
+  }
+  reject_root("artifact override", [](auto& root) { root["artifacts"][0]["id"] = "override"; });
+  reject_root("missing artifact field", [](auto& root) { root["artifacts"][0].erase("cpp_abi"); });
+  reject_root("artifact type", [](auto& root) { root["artifacts"][0]["cpp_abi"] = 12; });
+  reject_root("empty ABI", [](auto& root) { root["artifacts"][0]["cpp_abi"] = ""; });
+  reject_root("oversized ABI", [](auto& root) { root["artifacts"][0]["cpp_abi"] = std::string(257, 'a'); });
+  reject_root("control in ABI", [](auto& root) { root["artifacts"][0]["cpp_abi"] = "bad\nabi"; });
+  reject_root("ambiguous selector", [](auto& root) {
+    root["artifacts"][2]["target"] = kLinux;
+    root["artifacts"][2]["cpp_abi"] = kAbi;
+  });
+  reject_root("invalid identity", [](auto& root) { root["id"] = "Invalid"; });
+  reject_root("duplicate mode", [](auto& root) { root["execution_modes"] = {"in_process", "in_process"}; });
+  reject_root("invalid extensions", [](auto& root) { root["extensions"][0]["extra"] = true; });
+  reject_root("invalid settings", [](auto& root) { root["settings"] = Json::object(); });
+  const auto reject_members = [](std::string_view label, const auto& modify) {
+    auto members = MultiMembers(MultiManifest());
+    modify(members);
+    Rejects(label, [&] { (void)Archive::Read(Zip(members)); });
+  };
+  reject_members("missing module", [](auto& members) { members.erase(members.begin() + 1); });
+  reject_members("empty module", [](auto& members) { members[1].contents.clear(); });
+  reject_members("module directory", [](auto& members) { members[1].contents.clear(); members[1].name += '/'; members[1].mode = 0040755; });
+  reject_members("symlink module", [](auto& members) { members[1].mode = 0120777; });
+  reject_members("unlisted module", [](auto& members) { members.push_back({"modules/extra/plugin.so", "hidden"}); });
+  reject_members("unlisted module directory", [](auto& members) { members.push_back({"modules/extra/", {}, 0040755}); });
+  reject_members("root module in schema 2", [](auto& members) { members.push_back({"plugin.dll", "root"}); });
+  reject_members("case-aliased modules", [](auto& members) { members.push_back({"modules/Windows/abi/plugin.dll", "alias"}); });
+  reject_members("oversized module", [](auto& members) { members[1].contents.assign(64 * 1024 * 1024 + 1, 'x'); });
+  reject_members("duplicate root key", [](auto& members) {
+    members[0].contents.insert(1, "\"schema_version\":2,");
+  });
+  reject_members("duplicate key schema downgrade", [](auto& members) {
+    members[0].contents.insert(members[0].contents.size() - 1, ",\"schema_version\":1");
+  });
+  reject_members("duplicate artifact key", [](auto& members) {
+    const auto position = members[0].contents.find("\"cpp_abi\"");
+    members[0].contents.insert(position, "\"cpp_abi\":\"overwritten\",");
+  });
+  reject_members("duplicate nested metadata key", [](auto& members) {
+    const auto position = members[0].contents.find("\"label\"");
+    members[0].contents.insert(position, "\"label\":\"overwritten\",");
+  });
+  reject_members("deep manifest", [](auto& members) {
+    auto root = MultiManifest();
+    Json nested = 0;
+    for (int i = 0; i < 20; ++i) nested = Json{{"child", nested}};
+    root["extensions"][0]["metadata"] = nested;
+    members[0].contents = root.dump();
+  });
+  reject_members("malformed schema-2 JSON", [](auto& members) {
+    members[0].contents = "{\"schema_version\":2,\"id\":NaN}";
+  });
+  auto root = MultiManifest();
+  auto unique_members = MultiMembers(root);
+  root["artifacts"][2]["module"] = root["artifacts"][1]["module"];
+  unique_members[0].contents = root.dump();
+  Rejects("duplicate module reference with unique ZIP paths", [&] { (void)Archive::Read(Zip(unique_members)); });
+  Check(fs::is_empty(parent), "hostile package preview wrote files");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -231,12 +444,28 @@ int main(int argc, char** argv) {
     TempDirectory temp;
     CheckValidPackage(temp.root);
     CheckInvalidPackages(temp.root);
+    CheckMultiPlatform(temp.root);
+    CheckHostileMultiPlatform(temp.root);
     for (int i = 1; i < argc; ++i) {
       std::ifstream input(argv[i], std::ios::binary);
       Check(static_cast<bool>(input), "smoke-test archive missing");
       const auto archive = Archive::Read(Bytes(std::istreambuf_iterator<char>(input), {}));
-      const auto stage = archive.Extract(temp.root);
-      Check(ReadFile(stage.Path() / "plugin.json") == archive.Manifest(), "smoke-test manifest mismatch");
+      const auto root = Json::parse(archive.Manifest());
+      if (root.value("schema_version", 1) == 2) {
+        for (const auto& artifact : root.at("artifacts")) {
+          const auto target = artifact.at("target").get<std::string>();
+          const auto abi = artifact.at("cpp_abi").get<std::string>();
+          const auto selected = archive.ExtractForHost(temp.root, target, abi);
+          Check(ReadFile(selected.Path() / "plugin.json") == archive.ManifestForHost(target, abi),
+                "real multi-platform preview/staging mismatch");
+          Check(!fs::exists(selected.Path() / "modules"), "real multi-platform staged unselected modules");
+          Check(!ReadFile(selected.Path() / fs::path(artifact.at("module").get<std::string>()).filename()).empty(),
+                "real selected module missing");
+        }
+      } else {
+        const auto stage = archive.Extract(temp.root);
+        Check(ReadFile(stage.Path() / "plugin.json") == archive.Manifest(), "smoke-test manifest mismatch");
+      }
     }
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

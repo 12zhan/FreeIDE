@@ -70,7 +70,9 @@ FreeIDE supports in-process file handlers, icon themes, and side panels on Windo
 
 Open **File actions → Plugins → Install plugin…** and select a `.fpk` file. FreeIDE reads the package manifest to show the plugin ID, version, platform, and extensions. Approve the package to start extraction and installation. The Plugins page shows the progress and the latest installation log.
 
-Package the generated directory with `python3 plugin-sdk/pack_fpk.py PACKAGE_DIR OUTPUT.fpk` from the repository root. An `.fpk` is a ZIP archive with root `plugin.json`, one native module, optional `resources/`, and optional license notices. Windows and Android each require their matching package. See the [Material Icon Theme](plugins/material_icon/README.md) and [side panel](plugins/side_panel/README.md) examples.
+A plugin can be distributed as one `.fpk` containing multiple native modules. Its schema 2 `plugin.json` lists each module's target, C++ ABI and path. FreeIDE selects the matching module automatically during installation; common resources are included once. Build each platform normally, then run `python3 plugin-sdk/pack_fpk.py combine OUTPUT.fpk PACKAGE_DIR...`. See the [multi-platform format and compatibility guide](docs/multiplatform-fpk.md).
+
+The original `python3 plugin-sdk/pack_fpk.py PACKAGE_DIR OUTPUT.fpk` command and legacy single-platform packages remain supported. Released FreeIDE 0.1.0 cannot read schema 2, so provide legacy packages when supporting that older client. See the [Material Icon Theme](plugins/material_icon/README.md) and [side panel](plugins/side_panel/README.md) examples.
 
 ## Files and sidebar
 

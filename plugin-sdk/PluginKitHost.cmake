@@ -43,6 +43,7 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND MSVC
 endif ()
 
 _hpk_package_target(freeide_plugin_target)
+_hpk_set_abi(FreeIDE)
 target_compile_definitions(FreeIDE PRIVATE FREEIDE_HAS_PLUGINKIT=1
     FREEIDE_PLUGIN_TARGET="${freeide_plugin_target}")
 target_include_directories(FreeIDE PRIVATE "${CMAKE_CURRENT_LIST_DIR}")

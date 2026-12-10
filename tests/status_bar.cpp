@@ -164,6 +164,110 @@ void StatusFlow(const File& directory, const std::shared_ptr<PlatformResources>&
   Check(restored.left_limit == 0 && restored.right_limit == 2 && restored.positions.empty(),
         "Visible counts and reset positions survive reopening settings");
 }
+struct ActionsFixtureState {
+  State<bool> enabled{true};
+  int direct_calls = 0;
+  int enable_calls = 0;
+  int disable_calls = 0;
+  int unavailable_calls = 0;
+};
+View ActionsFixture() {
+  const auto state = UseService<ActionsFixtureState>();
+  const bool enabled = state->enabled.Get();
+  StatusBarEntry vim{
+      .id = "vim", .text = enabled ? "Vim enabled" : "Vim disabled",
+      .activate = [state] { ++state->direct_calls; },
+      .actions = {
+          {.id = "enable", .text = "Enable Vim", .checked = enabled,
+           .activate = [state] { ++state->enable_calls; state->enabled = true; }},
+          {.id = "disable", .text = "Disable Vim", .checked = !enabled,
+           .activate = [state] { ++state->disable_calls; state->enabled = false; }},
+          {.id = "unavailable", .text = "Unavailable Vim action", .enabled = false,
+           .activate = [state] { ++state->unavailable_calls; }},
+      }};
+  return Column{
+      Text("Source document").With(Grow()),
+      EditorStatusBar({std::move(vim)}),
+  }.With(CrossAlign(CrossAxisAlignment::Stretch));
+}
+void CheckActionChoices(UiTest& ui, bool enabled) {
+  const auto checked = [&](const char* label, bool expected) {
+    return ui.FindSemantics(UiSemanticSelector::AllOf(
+        UiSemanticSelector::Label(label), UiSemanticSelector::Checked(
+            expected ? SemanticCheckedState::Checked : SemanticCheckedState::Unchecked))).Exists();
+  };
+  Check(checked("Enable Vim", enabled) && checked("Disable Vim", !enabled),
+        "Action choices publish checked and unchecked state matching the current mode");
+  Check(ui.FindSemantics(UiSemanticSelector::AllOf(
+            UiSemanticSelector::Label("Unavailable Vim action"), UiSemanticSelector::Enabled(false))).Exists(),
+        "An unavailable action choice publishes disabled semantics");
+}
+void ActionsFlow(const std::shared_ptr<PlatformResources>& resources) {
+  std::shared_ptr<SettingsStore> settings;
+  std::shared_ptr<ActionsFixtureState> state;
+  const Application app(ActionsFixture, {.show_debug_overlay = false,
+      .application_hooks = {[&](ApplicationContext& context) {
+        settings = std::make_shared<SettingsStore>(std::nullopt);
+        state = std::make_shared<ActionsFixtureState>();
+        context.Provide(settings);
+        context.Provide(state);
+      }}});
+  UiTest ui(app, {.viewport = {900, 500}, .resource_provider = resources});
+  ui.TapAt(Center(Item(ui, "vim")));
+  ui.Pump(300ms);
+  Check(state->direct_calls == 0 && state->enable_calls == 0 && state->disable_calls == 0,
+        "Clicking a status entry with choices opens its menu without invoking any callback");
+  CheckActionChoices(ui, true);
+  ui.TapAt(Center(ui.Find(UiSelector::Text("Unavailable Vim action")).One().bounds));
+  ui.Pump(300ms);
+  Check(state->unavailable_calls == 0 && state->enabled.Get(),
+        "Tapping a disabled action cannot invoke its callback or change the mode");
+  // Dismiss and reopen so choice activation does not depend on disabled-menu dismissal policy.
+  ui.TapAt({450, 100});
+  ui.Pump(300ms);
+  ui.TapAt(Center(Item(ui, "vim")));
+  ui.Pump(300ms);
+  Choose(ui, "Disable Vim");
+  Check(state->disable_calls == 1 && state->enable_calls == 0 && state->direct_calls == 0 &&
+            ui.Find(UiSelector::Text("Vim disabled")).Exists(),
+        "The selected visible action invokes its own callback and updates the rendered status label");
+  ui.TapAt(Center(Item(ui, "vim")));
+  ui.Pump(300ms);
+  CheckActionChoices(ui, false);
+  ui.TapAt({450, 100});
+  ui.Pump(300ms);
+
+  auto preferences = settings->Get();
+  preferences.status_bar.left_limit = 0;
+  settings->Set(preferences);
+  ui.Pump();
+  Check(!ui.FindSemantics(UiSemanticSelector::Identifier("status-vim")).Exists(),
+        "The actions entry moves into overflow at visible count zero");
+  ui.Find(UiSelector::Key("status-more-left")).Tap();
+  ui.Pump(300ms);
+  Submenu(ui, "Vim disabled");
+  Check(state->direct_calls == 0 && state->disable_calls == 1,
+        "Opening the overflow action submenu does not invoke the entry callback");
+  CheckActionChoices(ui, false);
+  ui.TapAt(Center(ui.Find(UiSelector::Text("Unavailable Vim action")).One().bounds));
+  ui.Pump(300ms);
+  Check(state->unavailable_calls == 0 && !state->enabled.Get(),
+        "Disabled choices remain inert inside the overflow submenu");
+  ui.TapAt({450, 100});
+  ui.Pump(300ms);
+  ui.Find(UiSelector::Key("status-more-left")).Tap();
+  ui.Pump(300ms);
+  Submenu(ui, "Vim disabled");
+  Choose(ui, "Enable Vim");
+  Check(state->enable_calls == 1 && state->disable_calls == 1 && state->direct_calls == 0 && state->enabled.Get(),
+        "An overflow action invokes the selected callback and updates the live mode");
+  ui.Find(UiSelector::Key("status-more-left")).Tap();
+  ui.Pump(300ms);
+  Check(ui.Find(UiSelector::Text("Vim enabled")).Exists() && !ui.Find(UiSelector::Text("Vim disabled")).Exists(),
+        "Reopening overflow shows the updated status label");
+  Submenu(ui, "Vim enabled");
+  CheckActionChoices(ui, true);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -173,6 +277,7 @@ int main(int argc, char** argv) {
         "folio-status-bar-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const auto resources = std::make_shared<folio::test::PackageResources>(argv[1]);
     StatusFlow(directory, resources);
+    ActionsFlow(resources);
     std::cout << "Status bar UI tests passed\n";
     return 0;
   } catch (const std::exception& error) {

@@ -322,19 +322,22 @@ View SourceEditorPane(ce::EditorController editor, SourceEditorOptions options) 
   const auto plugins = editor_service->plugins;
   const auto editor_focused = UseState(false);
   const auto mount = UseState(std::shared_ptr<EditorPluginMount>{});
+  const auto document_load_revision = UseState(std::uint64_t{0});
   const auto plugin_key_revision = UseState(std::uint64_t{0});
   const bool plugin_available = plugins && plugins->ready.Get() &&
       plugins->package_work.Get() != FilePlugins::PackageWork::Changing &&
       plugins->package_work.Get() != FilePlugins::PackageWork::Installing;
   const auto plugin_revision = plugins ? plugins->revision.Get() : 0;
   Lifecycle([=] {
-    if (!plugin_available) {
-      if (mount.Get()) mount.Get()->Detach();
-      mount = nullptr;
-    } else if (ready.Get() && !mount.Get()) {
+    // A catalog revision can add factories to a previously empty mount. Release
+    // the old sessions before attaching replacements, without depending on mount
+    // itself (writing that state must not restart this lifecycle).
+    if (mount.Get()) mount.Get()->Detach();
+    mount = nullptr;
+    if (ready.Get() && plugin_available) {
       mount = std::make_shared<EditorPluginMount>(plugins, editor);
     }
-  }, ready.Get(), plugin_available, plugin_revision, editor);
+  }, ready, document_load_revision, plugin_available, plugin_revision, plugins, editor);
   Lifecycle([mount] {
     return [mount] { if (mount.Get()) mount.Get()->Detach(); };
   });
@@ -390,6 +393,9 @@ View SourceEditorPane(ce::EditorController editor, SourceEditorOptions options) 
   if (const auto instance=mount.Get()) for (const auto& item:instance->StatusItems()) {
     status_items.push_back({item.id,item.text,item.tooltip,item.icon,
         item.side==freeide::plugins::StatusBarSide::Right,item.priority,item.enabled,item.activate});
+    for (const auto& action : item.actions) {
+      status_items.back().actions.push_back({action.id, action.text, action.enabled, action.checked, action.activate});
+    }
   }
 #endif
   return Column {
@@ -405,8 +411,7 @@ View SourceEditorPane(ce::EditorController editor, SourceEditorOptions options) 
         .On<ce::EditorEvents::DocumentLoaded>([=] {
           ready = true;
 #ifdef FREEIDE_HAS_DESKTOP_PLUGINS
-          if (mount.Get()) mount.Get()->Detach();
-          mount = plugin_available ? std::make_shared<EditorPluginMount>(plugins, editor) : nullptr;
+          ++document_load_revision;
 #endif
         })
 #ifdef FREEIDE_HAS_DESKTOP_PLUGINS
@@ -428,7 +433,7 @@ View SourceEditorPane(ce::EditorController editor, SourceEditorOptions options) 
         .With(options.focus, Grow(), Enabled(options.available),
               Semantics{.role = SemanticRole::TextField, .label = l10n::document_editor,
                         .value = options.document.GetText(), .identifier = "article-editor"}).Key("source-editor"),
-    EditorStatusBar(std::move(status_items)),
+    EditorStatusBar(std::move(status_items)).With(Frame{.min_height = 26.0F}),
   }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(theme.colors.background));
 }
 

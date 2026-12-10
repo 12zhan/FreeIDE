@@ -19,6 +19,17 @@ std::vector<MenuEntry> ItemOptions(const StatusBarEntry& item, const std::shared
     MenuItem("Restore default position", [=] { Place(settings, item.id, ""); }),
   };
 }
+std::vector<MenuEntry> ItemActions(const StatusBarEntry& item) {
+  std::vector<MenuEntry> entries;
+  for (const auto& action : item.actions) {
+    auto entry = MenuItem(action.text, [activate = action.activate, enabled = item.enabled && action.enabled] {
+      if (enabled && activate) activate();
+    }).Enabled(item.enabled && action.enabled);
+    if (action.checked) entry = std::move(entry).Checked(*action.checked);
+    entries.emplace_back(std::move(entry));
+  }
+  return entries;
+}
 [[huxerui::composable]]
 View StatusItemView(StatusBarEntry item, std::shared_ptr<SettingsStore> settings) {
   const auto menu = UseMenu();
@@ -32,7 +43,8 @@ View StatusItemView(StatusBarEntry item, std::shared_ptr<SettingsStore> settings
       Tooltip(item.tooltip.empty() ? item.text : item.tooltip),
       PointerCursor(PointerCursorKind::Hand))
     .OnClick([=] {
-      if (item.enabled && item.activate) item.activate();
+      if (!item.actions.empty()) menu.Show(anchor, ItemActions(item));
+      else if (item.enabled && item.activate) item.activate();
       else menu.Show(anchor, ItemOptions(item, settings));
     })
     .On<ViewEvents::ContextMenuRequested>([=](Point point) { menu.ShowAt(point, ItemOptions(item, settings)); })
@@ -55,7 +67,10 @@ View StatusGroup(std::vector<StatusBarEntry> items, int limit, bool right, std::
         for (std::size_t i=visible;i<items.size();++i) {
           const auto item=items[i];
           const auto invoke=[=] { if (item.enabled && item.activate) item.activate(); };
-          if (item.icon) entries.emplace_back(MenuItem(*item.icon,item.text,invoke).Enabled(item.enabled));
+          if (!item.actions.empty()) {
+            if (item.icon) entries.emplace_back(MenuItem(*item.icon,item.text,ItemActions(item)).Enabled(item.enabled));
+            else entries.emplace_back(MenuItem(item.text,ItemActions(item)).Enabled(item.enabled));
+          } else if (item.icon) entries.emplace_back(MenuItem(*item.icon,item.text,invoke).Enabled(item.enabled));
           else entries.emplace_back(MenuItem(item.text,invoke).Enabled(item.enabled));
           entries.emplace_back(MenuItem("Configure " + item.text, ItemOptions(item,settings)));
         }

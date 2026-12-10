@@ -5,6 +5,7 @@
 #include <huxerui/huxerui.h>
 #include <algorithm>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace folio {
@@ -59,7 +60,12 @@ public:
     if (!Alive() || !fp::detail::IsIdentity(item.id) || item.text.size() > 128 ||
         item.tooltip.size() > 512 ||
         (item.side != fp::StatusBarSide::Left && item.side != fp::StatusBarSide::Right) ||
-        (!items_.contains(item.id) && items_.size() >= 32)) return false;
+        (!items_.contains(item.id) && items_.size() >= 32) || item.actions.size() > 16) return false;
+    std::set<std::string, std::less<>> action_ids;
+    for (const auto& action : item.actions) {
+      if (!fp::detail::IsIdentity(action.id) || action.text.size() > 128 ||
+          !action_ids.insert(action.id).second) return false;
+    }
     const auto id = item.id;
     items_.insert_or_assign(id, std::move(item));
     RefreshStatuses();
@@ -96,6 +102,13 @@ private:
       if (item.activate) entry.activate = [weak = weak_from_this(), id] {
         if (const auto session = weak.lock()) session->Activate(id);
       };
+      for (const auto& action : item.actions) {
+        fp::StatusAction wrapped{action.id, action.text, action.enabled, action.checked, {}};
+        if (action.activate) wrapped.activate = [weak = weak_from_this(), id, action_id = action.id] {
+          if (const auto session = weak.lock()) session->ActivateAction(id, action_id);
+        };
+        entry.actions.push_back(std::move(wrapped));
+      }
       entries.push_back(std::move(entry));
     }
     status_items_ = std::move(entries);
@@ -109,6 +122,22 @@ private:
     const auto found = items_.find(id);
     if (found == items_.end() || !found->second.enabled || !found->second.activate) return;
     auto callback = found->second.activate;
+    try { callback(); }
+    catch (...) { (void)RemoveStatus(id); }
+  }
+  void ActivateAction(const std::string& id, const std::string& action_id) {
+    // Pin before copying plugin code so callback destruction precedes unload,
+    // including when the action synchronously closes or republishes its editor.
+    const auto pin = handle_.lock();
+    if (!pin || !Alive()) return;
+    const auto found = items_.find(id);
+    if (found == items_.end() || !found->second.enabled) return;
+    const auto& actions = found->second.actions;
+    const auto action = std::find_if(actions.begin(), actions.end(), [&](const auto& candidate) {
+      return candidate.id == action_id;
+    });
+    if (action == actions.end() || !action->enabled || !action->activate) return;
+    auto callback = action->activate;
     try { callback(); }
     catch (...) { (void)RemoveStatus(id); }
   }

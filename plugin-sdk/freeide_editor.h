@@ -65,9 +65,10 @@ inline constexpr huxerui::pluginkit::ExtensionPoint<EditorExtension> EditorExten
 
 namespace huxerui::pluginkit {
 template<> struct Contract<freeide::plugins::EditorExtension> {
-    // v2 adds status registration to the EditorSession ABI passed to Attach.
-    static constexpr ContractInfo Info{"freeide.editor-extension", 2,
-        "0d4e62069ed3d17ffab1b9c73e8a685d65702d9b607e25d81d6972924381d927"};
+    // v3 appends popup actions to StatusItem, changing the layout passed through
+    // EditorSession. v2 binaries must be rebuilt; old source aggregates still work.
+    static constexpr ContractInfo Info{"freeide.editor-extension", 3,
+        "4fae45dfe13c6d5bef1781df4d98dff66714969dab0832f16ae439899257930e"};
 };
 static_assert(freeide::plugins::detail::ValidContract(freeide::plugins::EditorExtensions.id,
     Contract<freeide::plugins::EditorExtension>::Info));

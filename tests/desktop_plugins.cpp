@@ -185,7 +185,6 @@ void NativeHost(const File& profile, const File& package, const char* resources)
         state.plugins = std::make_shared<folio::FilePlugins>(profile, UseApplicationTaskScope());
         context.Provide(std::make_shared<folio::SettingsStore>(std::nullopt));
         context.Provide(std::make_shared<folio::EditorPluginService>(folio::EditorPluginService{state.plugins}));
-        state.plugins->manager.InstallPackage(package, inspected.digest, {.mode = hpk::ExecutionMode::InProcess});
         UseApplicationTaskScope().Launch([&]() -> Task<void> {
           try { co_await state.plugins->Initialize(); }
           catch (const std::exception& error) { state.failure = error.what(); }
@@ -199,13 +198,47 @@ void NativeHost(const File& profile, const File& package, const char* resources)
   Wait(ui, [&] { return state.initialized; }, "Initialize the real plugin manager");
   Check(state.failure.empty() && state.plugins->startup_error.empty(),
         "Initialize native contracts: " + state.failure + state.plugins->startup_error);
+  Check(state.plugins->Catalog().empty(), "New profile starts with an empty, ready plugin catalog");
+  state.editors = true;
+  Wait(ui, [&] {
+    return state.first.GetDocument() && state.second.GetDocument() &&
+        InputEnabled(state.first) && InputEnabled(state.second);
+  }, "Open ordinary editors before any plugin is installed");
+  ui.Pump();
+  for (const auto* pane : {"first-pane", "second-pane"}) {
+    const auto parent = ui.Find(UiSelector::Key(pane));
+    const auto bounds = parent.One().bounds;
+    const auto editor = parent.Find(UiSelector::Key("source-editor")).One().bounds;
+    const auto status = parent.Find(UiSelector::Key("editor-status-bar")).One().bounds;
+    const auto language = parent.Find(UiSelector::Key("status-freeide.language")).One().bounds;
+    const auto position = parent.Find(UiSelector::Key("status-freeide.position")).One().bounds;
+    Check(language.height > 0 && position.height > 0 &&
+          language.y >= status.y && position.y >= status.y &&
+          language.y + language.height <= status.y + status.height + 0.5F &&
+          position.y + position.height <= status.y + status.height + 0.5F,
+          "Built-in language and line/column status remain visible before plugin installation");
+    Check(bounds.height > 0 && bounds.y + bounds.height <= 640.5F && status.height >= 25.0F &&
+          status.y >= editor.y + editor.height - 0.5F &&
+          status.y + status.height <= bounds.y + bounds.height + 0.5F &&
+          status.y + status.height >= bounds.y + bounds.height - 0.5F,
+          "Bottom status bar keeps its minimum height inside the Grow pane and viewport");
+  }
+  Check(!ui.Find(UiSelector::Key("status-freeide.test.native-editor:mode")).Exists(),
+        "Empty catalog mounts contain no plugin status items");
+  // Keep the editor and its empty mount alive throughout the catalog change.
+  // Installing before mounting cannot catch a stale empty EditorPluginMount.
+  const auto inspected = folio::InspectFilePlugin(package);
+  const auto catalog_revision = state.plugins->revision.Get();
+  state.plugins->manager.InstallPackage(package, inspected.digest, {.mode = hpk::ExecutionMode::InProcess});
+  state.plugins->Refresh();
+  Check(state.plugins->ready.Get() && state.plugins->revision.Get() > catalog_revision,
+        "Installing refreshes the catalog while it remains ready");
   const auto& pages = state.plugins->SettingsPages();
   Check(pages.size() == 1 && pages[0].id == settings_id && pages[0].title == "Native editor preferences" &&
         pages[0].keywords == std::vector<std::string>{"modal", "typing"}, "Register settings page metadata");
   Check(Events(profile).empty(), "Catalog and metadata refresh leave native factories lazy");
   Check(!state.plugins->CreateSettingsPage("unknown:page"), "Unknown settings pages do not activate plugins");
 
-  state.editors = true;
   Wait(ui, [&] {
     if (!state.plugins->startup_error.empty()) throw std::runtime_error("Editor activation: " + state.plugins->startup_error);
     return state.first.GetDocument() && state.second.GetDocument() &&
@@ -215,7 +248,12 @@ void NativeHost(const File& profile, const File& package, const char* resources)
         "Two editor mounts share one activation without creating settings");
   ui.Pump();
   const auto mode_items = ui.Find(UiSelector::Key("status-freeide.test.native-editor:mode"));
-  Check(mode_items.Count() == 2, "Each editor displays its registered plugin status below the editor");
+  Check(mode_items.Count() == 2 && ui.Find(UiSelector::Text("FIXTURE NORMAL")).Count() == 2,
+        "Installing into already-open editors publishes both Normal mode status items");
+  const auto initial_attaches = Count(Events(profile), "attach\n");
+  for (int i = 0; i < 4; ++i) ui.Pump(16ms);
+  Check(initial_attaches == 2 && Count(Events(profile), "attach\n") == initial_attaches,
+        "Mount state recomposition does not repeatedly attach plugin instances");
   ui.Find(UiSelector::Key("first-pane")).Find(UiSelector::Key("status-freeide.test.native-editor:mode")).Tap();
   ui.Pump();
   Check(InputEnabled(state.first) && Count(Events(profile), "status-mode-activate\n") == 1,
@@ -237,12 +275,16 @@ void NativeHost(const File& profile, const File& package, const char* resources)
   Check(state.first.GetCursorPosition()->column == 1, "Native extension moves the real editor cursor");
   Check(ui.SendKey({.key = Key::I, .text = "i"}), "Insert mode entry is consumed");
   ui.Pump();
-  Check(InputEnabled(state.first) && !InputEnabled(state.second) && Text(state.first) == initial,
-        "Insert entry does not insert i and leaves the second editor in Normal mode");
+  Check(InputEnabled(state.first) && !InputEnabled(state.second) && Text(state.first) == initial &&
+        ui.Find(UiSelector::Text("FIXTURE INSERT")).Count() == 1 &&
+        ui.Find(UiSelector::Text("FIXTURE NORMAL")).Count() == 1,
+        "Insert entry updates status without inserting i or changing the second editor's Normal mode");
   Check(SendText(ui, TextInputCommandKind::CommitText, "X") == TextInputResultCode::Ok &&
         Text(state.first) == "aXlpha", "Insert typing reaches the native text client exactly once");
   ui.PressKey(Key::Escape);
-  Check(!InputEnabled(state.first), "Escape returns the first editor to Normal mode");
+  Check(!InputEnabled(state.first) && ui.Find(UiSelector::Text("FIXTURE NORMAL")).Count() == 2 &&
+        !ui.Find(UiSelector::Text("FIXTURE INSERT")).Exists(),
+        "Escape restores Normal mode status and native text admission");
   Check(SendText(ui, TextInputCommandKind::CommitText, "blocked") != TextInputResultCode::Ok,
         "Native text admission closes again after Escape");
 
@@ -253,6 +295,15 @@ void NativeHost(const File& profile, const File& package, const char* resources)
   Check(SendText(ui, TextInputCommandKind::CommitText, "Y") == TextInputResultCode::Ok &&
         Text(state.second) == "Ybravo" && Text(state.first) == "aXlpha", "Typing stays in the focused editor");
   ui.PressKey(Key::Escape);
+
+  state.plugins->Refresh();
+  Wait(ui, [&] { return Count(Events(profile), "attach\n") == initial_attaches + 2; },
+       "A later catalog revision replaces both live editor mounts");
+  Check(Count(Events(profile), "detach-inert\n") == initial_attaches &&
+        Count(Events(profile), "editor-destroy\n") == initial_attaches &&
+        Text(state.first) == "aXlpha" && Text(state.second) == "Ybravo" &&
+        ui.Find(UiSelector::Text("FIXTURE NORMAL")).Count() == 2,
+        "Catalog replacement detaches old sessions exactly once and preserves editor documents");
 
   state.settings = true;
   Wait(ui, [&] { return ui.Find(UiSelector::Key("fixture-settings-field")).Exists(); }, "Lazily mount native settings view");

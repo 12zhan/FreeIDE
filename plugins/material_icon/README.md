@@ -4,7 +4,7 @@ The `freeide.material_icon` package implements FreeIDE’s `freeide.icon-themes`
 
 ## Build and install
 
-Use CMake 3.24 or later, Python 3, a matching shared HuxerUI SDK, and the FreeIDE plugin SDK published for your build configuration. Run these commands from the FreeIDE repository root with your HuxerUI SDK path.
+Use CMake 3.24 or later, a matching shared HuxerUI SDK, and the FreeIDE plugin SDK published for your build configuration. Run these commands from the FreeIDE repository root with your HuxerUI SDK path.
 
 ```powershell
 cmake -S plugins/material_icon -B build/windows-material-icon `
@@ -16,7 +16,14 @@ cmake --build build/windows-material-icon --config Release --target freeide-mate
 
 For a Ninja cross-build, use `-G Ninja`, the Windows x64 MSVC-ABI toolchain you used for FreeIDE, and `-DCMAKE_BUILD_TYPE=Release`. The HuxerUI SDK must include its resource compiler (`hrc`) for your build machine. Compilation uses only the local SDKs and bundled data.
 
-Run `python3 plugin-sdk/pack_fpk.py build/windows-material-icon/packages/freeide-material-icon/Release material-icon.fpk`. Select the resulting `.fpk` from **File actions → Plugins → Install plugin…**.
+Create the distribution bundle with the Windows SDK's native tool:
+
+```powershell
+& "$PWD/build/windows/plugin-sdk/FreeIDE/Release/hpk.exe" bundle `
+  build/windows-material-icon/packages/freeide-material-icon/Release --output material-icon.hpk
+```
+
+The generated package directory uses native schema-1 `plugin.json`; the bundle has root `bundle.json`. Select the resulting `.hpk` from **File actions → Plugins → Install plugin…**. FreeIDE 0.2.0 does not accept old `.fpk` archives; rebuild with the matching SDK.
 
 ## Matching and assets
 

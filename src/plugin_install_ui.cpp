@@ -42,8 +42,6 @@ View PluginExtensions(const std::vector<std::string>& extensions) {
 
 StringResource PhaseLabel(PluginInstallPhase phase) {
   switch (phase) {
-    case PluginInstallPhase::Extracting: return l10n::plugins_extracting;
-    case PluginInstallPhase::Validating: return l10n::plugins_validating;
     case PluginInstallPhase::Installing: return l10n::plugins_installing;
     case PluginInstallPhase::Installed: return l10n::plugins_installed;
     case PluginInstallPhase::RestartRequired: return l10n::plugins_restart_required;
@@ -65,6 +63,8 @@ View PluginInstallConfirmation(DialogContext context, PluginPackagePreview packa
       PackageField(l10n::plugins_package_id, PluginIdentity(package.id, theme), theme),
       PackageField(l10n::plugins_package_version, PluginIdentity(package.version, theme), theme),
       PackageField(l10n::plugins_package_platform, PluginIdentity(package.target, theme), theme),
+      package.bundle_targets.empty() ? View{} : PackageField(l10n::plugins_bundle_targets,
+          PluginExtensions(package.bundle_targets), theme),
       PackageField(l10n::plugins_package_extensions,
                    PluginExtensions(package.extensions), theme),
   }.With(Spacing(9.0F), CrossAlign(CrossAxisAlignment::Stretch)), theme);
@@ -88,14 +88,10 @@ View PluginInstallCard(const PluginInstallStatus& status) {
   const auto clipboard = UseApplication().Clipboard();
   const auto copied = UseState(false);
   const bool failed = status.phase == PluginInstallPhase::Failed;
-  const bool extracting = status.phase == PluginInstallPhase::Extracting;
-  const bool working = extracting || status.phase == PluginInstallPhase::Validating ||
-      status.phase == PluginInstallPhase::Installing;
+  const bool working = status.phase == PluginInstallPhase::Installing;
   const auto phase_color = failed ? theme.colors.error : theme.colors.on_surface;
-  const auto progress = std::clamp(status.progress, 0.0F, 1.0F);
   auto heading = Row{
       Text(PhaseLabel(status.phase), TextRole::Label).With(Grow(), Foreground(phase_color)),
-      extracting ? View(Text(std::to_string(static_cast<int>(progress * 100.0F)) + "%", TextRole::Label)) : View{},
   }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center));
   const bool show_log = log_open.Get().value_or(failed);
   View details;
@@ -117,7 +113,7 @@ View PluginInstallCard(const PluginInstallStatus& status) {
   return PackageSurface(Column{
       std::move(heading),
       PluginIdentity(status.filename, theme),
-      working ? (extracting ? View(ProgressBar(progress)) : View(ProgressBar{})) : View{},
+      working ? View(ProgressBar{}) : View{},
       status.log.empty() ? View{} : View(Flow{
           Button(show_log ? l10n::plugins_hide_log : l10n::plugins_install_log)
               .OnClick([log_open, copied, show_log] {

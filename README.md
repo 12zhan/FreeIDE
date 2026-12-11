@@ -60,7 +60,7 @@ FreeIDE version
 FreeIDE agent
 ```
 
-On Windows builds with PluginKit, `plugin list` shows installed plugins and `plugin browse` prints the [Free-IDE GitHub organization](https://github.com/Free-IDE). Download a Windows `.fpk` from a plugin repository's Releases page. Run `plugin install <file.fpk> --yes` to install it or `plugin update <file.fpk> --yes` to stage a different version of an installed plugin with the same ID. `--yes` explicitly authorizes installing or updating native code. Use packages from sources you trust. Close the FreeIDE GUI before running `list`, `install`, or `update` so the CLI can open the same plugin profile. Launch the GUI again to apply a staged update.
+On Windows builds with PluginKit, `plugin list` shows installed plugins and `plugin browse` prints the [Free-IDE GitHub organization](https://github.com/Free-IDE). Download a native Windows `.hpk` bundle from a plugin repository's Releases page. Run `plugin install <file.hpk> --yes` to install it or `plugin update <file.hpk> --yes` to stage a different version of an installed plugin with the same ID. `--yes` explicitly authorizes installing or updating native code. Use packages from sources you trust. Close the FreeIDE GUI before running `list`, `install`, or `update` so the CLI can open the same plugin profile. Launch the GUI again to apply a staged update.
 
 The CLI returns `0` on success, `1` on operation failure, and `2` on invalid usage.
 
@@ -68,11 +68,11 @@ The CLI returns `0` on success, `1` on operation failure, and `2` on invalid usa
 
 FreeIDE supports in-process file handlers, icon themes, and side panels on Windows and Android. Use CMake 3.24 or later. Build the `FreeIDE-plugin-sdk` target to publish the headers and ABI stamp for your platform. Android plugin builds also use the shared runtime published by that target and `ANDROID_STL=c++_shared`. See the [standalone `.note` example](plugins/note/README.md) for a Windows file handler.
 
-Open **File actions → Plugins → Install plugin…** and select a `.fpk` file. FreeIDE reads the package manifest to show the plugin ID, version, platform, and extensions. Approve the package to start extraction and installation. The Plugins page shows the progress and the latest installation log.
+Open **File actions → Plugins → Install plugin…** and select a native `.hpk` bundle. PluginKit asynchronously inspects the package, selects the current target and presents metadata for approval. Installation binds the approved payload and complete ZIP digests, then reverifies them before commit. The Plugins page reports installation phases and errors.
 
-A plugin can be distributed as one `.fpk` containing multiple native modules. Its schema 2 `plugin.json` lists each module's target, C++ ABI and path. FreeIDE selects the matching module automatically during installation; common resources are included once. Build each platform normally, then run `python3 plugin-sdk/pack_fpk.py combine OUTPUT.fpk PACKAGE_DIR...`. See the [multi-platform format and compatibility guide](docs/multiplatform-fpk.md).
+Build each platform normally, then use the matching upstream `hpk bundle PACKAGE_DIR... --output my-plugin.hpk` tool. Distribution uses upstream `bundle.json` and `targets/<target>/` payloads directly. See the [native bundle migration guide](docs/multiplatform-fpk.md).
 
-The original `python3 plugin-sdk/pack_fpk.py PACKAGE_DIR OUTPUT.fpk` command and legacy single-platform packages remain supported. Released FreeIDE 0.1.0 cannot read schema 2, so provide legacy packages when supporting that older client. See the [Material Icon Theme](plugins/material_icon/README.md) and [side panel](plugins/side_panel/README.md) examples.
+This is a breaking migration: the custom FreeIDE `.fpk` readers and Python packer are removed, and old `.fpk` packages are not accepted. Rebuild plugins against the new SDK and distribute native bundles. Historical clients and releases remain unchanged. See the [Material Icon Theme](plugins/material_icon/README.md) and [side panel](plugins/side_panel/README.md) examples.
 
 ## Files and sidebar
 

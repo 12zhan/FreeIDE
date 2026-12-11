@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -37,12 +38,22 @@ struct EditorSettings {
 /// Resolves the configured code font using the application's packaged resources.
 huxerui::FontFamily CodeFontFamily(const EditorSettings& settings);
 
+/// Explicit overrides keyed by the host's stable qualified status item ID.
+struct StatusBarSettings {
+  int left_limit = 4;
+  int right_limit = 4;
+  std::map<std::string, std::string> positions;
+
+  bool operator==(const StatusBarSettings&) const = default;
+};
+
 /// Application preferences shared across windows, independent of documents and editor history.
 struct FolioSettings {
   std::string theme{"parchment"};
   int ui_font_percent = 100;
   EditorSettings editor;
   ShortcutOverrides shortcuts;
+  StatusBarSettings status_bar;
 
   bool operator==(const FolioSettings&) const = default;
 };

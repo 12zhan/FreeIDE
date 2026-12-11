@@ -1,0 +1,242 @@
+diff --git a/include/huxerui/codeeditor/controller.h b/include/huxerui/codeeditor/controller.h
+index 7352eee..8e7b737 100644
+--- a/include/huxerui/codeeditor/controller.h
++++ b/include/huxerui/codeeditor/controller.h
+@@ -50,6 +50,13 @@ class EditorController {
+   /// @return An empty value outside the mounted session.
+   [[nodiscard]] std::optional<EditorSettingsHandle> GetSettings() const;
+ 
++  /// @brief Reports whether a native text composition is active; false outside the mounted session.
++  [[nodiscard]] bool IsComposing() const;
++
++  /// @brief Restores the active composition's saved text and selection and clears its marker.
++  /// @return True if a composition was cancelled; false when absent or outside the mounted session.
++  bool CancelComposition() const;
++
+   /// @brief Replaces keyboard bindings and custom command handlers.
+   /// @param key_map Bindings to install for subsequent key input.
+   bool SetKeyMap(EditorKeyMap key_map) const;
+diff --git a/include/huxerui/codeeditor/model.h b/include/huxerui/codeeditor/model.h
+index d431760..69c90a0 100644
+--- a/include/huxerui/codeeditor/model.h
++++ b/include/huxerui/codeeditor/model.h
+@@ -213,6 +213,11 @@ struct EditorSettings {
+   bool backspace_unindent = true;
+   /// Whether document editing and platform text input are disabled.
+   bool read_only = false;
++  /// Whether native text input and default typing keys are enabled.
++  /// Disabling cancels composition; controller edits and standard Ctrl/Meta
++  /// clipboard, Select All, Undo, and Redo shortcuts remain available.
++  /// The host handles other modal keys through ViewEvents::KeyIntercept.
++  bool text_input_enabled = true;
+   /// Positive default tab width in columns. Language rules may override it.
+   std::uint32_t tab_size = 4;
+   /// Whether indentation uses spaces by default. Language rules may override it.
+diff --git a/src/codeeditor/codeeditor.cpp b/src/codeeditor/codeeditor.cpp
+index ea397cd..3bd5d61 100644
+--- a/src/codeeditor/codeeditor.cpp
++++ b/src/codeeditor/codeeditor.cpp
+@@ -730,6 +730,16 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
+     const auto previous = settings_;
+     settings_ = next;
+     settings_.scale = core_->getViewState().scale;
++    if (initial || next.text_input_enabled != previous.text_input_enabled) {
++      // Cancel before other settings actions can settle composition (for example read-only).
++      text_input_->SetInputEnabled(next.text_input_enabled);
++      if (!next.text_input_enabled) {
++        DismissCompletion();
++        DismissInlineSuggestion();
++      }
++      // Schedule UiWindow to publish the new input configuration and state.
++      Invalidate();
++    }
+     if (initial || next.editor_text_size != previous.editor_text_size || next.font_family != previous.font_family ||
+         next.line_number_margin != previous.line_number_margin) {
+       UpdateFontMetrics();
+@@ -975,6 +985,22 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
+   }
+ 
+   bool HandleKey(const KeyEvent& event) {
++    if (!settings_.text_input_enabled) {
++      // Modal hosts retain the standard clipboard, selection, and history chords.
++      // Other keys belong to the host, including printable and newline input.
++      if ((!event.modifiers.control && !event.modifiers.meta) || event.modifiers.alt) return false;
++      switch (event.key) {
++      case Key::C:
++      case Key::A:
++      case Key::V:
++      case Key::X:
++      case Key::Y:
++        if (event.modifiers.shift) return false;
++        break;
++      case Key::Z: break;
++      default: return false;
++      }
++    }
+     UpdatePointerModifiers(ToModifiers(event.modifiers));
+     if (event.type != KeyEventType::Down) return false;
+ 
+@@ -996,7 +1022,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
+ 
+     const auto key = ToKeyEvent(event);
+     auto result = core_->handleKeyEvent(key);
+-    if (!result.handled && key.key_code != KeyCode::NONE && !event.text.empty() &&
++    if (settings_.text_input_enabled && !result.handled && key.key_code != KeyCode::NONE && !event.text.empty() &&
+         !event.modifiers.control && !event.modifiers.meta) {
+       Dispatch(result);
+       result = core_->handleKeyEvent({KeyCode::NONE, key.text, key.modifiers});
+@@ -1031,7 +1057,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
+     const auto gesture = last_pointer_touch_ ? TouchGesture(event) : ToGestureEvent(event);
+     const auto result = core_->handleGestureEvent(gesture);
+     Dispatch(result);
+-    if (last_pointer_touch_ && !settings_.read_only && result.hit_target.type == se::HitTargetType::NONE &&
++    if (last_pointer_touch_ && settings_.text_input_enabled && !settings_.read_only &&
++        result.hit_target.type == se::HitTargetType::NONE &&
+         (result.gesture_type == se::GestureType::TAP || result.gesture_type == se::GestureType::DOUBLE_TAP)) {
+       show_keyboard_();
+     }
+@@ -1255,6 +1282,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
+           return editor ? editor->RangeRects(range) : std::vector<Rect>{};
+         });
+     input->SetCaretWidth(theme_.caret_width);
++    input->SetInputEnabled(settings_.text_input_enabled);
+     return input;
+   }
+ 
+@@ -2500,6 +2528,14 @@ std::optional<EditorSettingsHandle> EditorController::GetSettings() const {
+   return state_->Invoke([this](EditorSession&) { return std::optional(EditorSettingsHandle(state_)); });
+ }
+ 
++bool EditorController::IsComposing() const {
++  return state_->Invoke([](EditorSession& editor) { return editor.Core().hasComposition(); });
++}
++
++bool EditorController::CancelComposition() const {
++  return state_->Invoke([](EditorSession& editor) { return editor.TextInput()->CancelComposition(); });
++}
++
+ namespace {
+ 
+ template <class T>
+diff --git a/src/codeeditor/text_input_bridge.cpp b/src/codeeditor/text_input_bridge.cpp
+index b973011..3b92813 100644
+--- a/src/codeeditor/text_input_bridge.cpp
++++ b/src/codeeditor/text_input_bridge.cpp
+@@ -94,7 +94,7 @@ TextInputBridge::TextInputBridge(std::shared_ptr<se::EditorCore> core, std::shar
+ 
+ void TextInputBridge::Detach() {
+   if (!dispatch_) return;
+-  EndCoreSession();
++  EndCoreSession(CompositionEndPolicy::Finish);
+   // UiWindow can read the outgoing state while it switches input clients.
+   retired_state_ = State();
+   dispatch_ = {};
+@@ -128,12 +128,28 @@ void TextInputBridge::SetCaretWidth(float width) {
+   }
+ }
+ 
++void TextInputBridge::SetInputEnabled(bool enabled) {
++  if (input_enabled_ == enabled) return;
++  input_enabled_ = enabled;
++  ++revision_;
++  if (!enabled) EndCoreSession(CompositionEndPolicy::Cancel);
++}
++
++bool TextInputBridge::CancelComposition() {
++  if (!dispatch_ || core_session_id_ == 0 || !core_->hasComposition()) return false;
++  se::ImeCommand command;
++  command.kind = se::ImeCommandKind::CANCEL_COMPOSITION;
++  const auto result = core_->applyImeCommands({core_session_id_, {command}});
++  dispatch_(result);
++  return result.ime_state.result_code == se::ImeResultCode::OK && !core_->hasComposition();
++}
++
+ TextInputConfiguration TextInputBridge::Configuration() const {
+   return {
+       .action = TextInputAction::Newline,
+       .multiline = true,
+       .autocorrect = false,
+-      .read_only = !dispatch_ || core_->isReadOnly(),
++      .read_only = !dispatch_ || !input_enabled_ || core_->isReadOnly(),
+       .keyboard_policy = SoftwareKeyboardPolicy::Manual,
+   };
+ }
+@@ -164,6 +180,7 @@ bool TextInputBridge::Matches(TextInputSessionId session) const noexcept {
+ }
+ 
+ bool TextInputBridge::BeginCoreSession() {
++  if (!dispatch_ || !input_enabled_ || core_->isReadOnly()) return false;
+   if (core_session_id_ != 0) {
+     return true;
+   }
+@@ -175,7 +192,10 @@ bool TextInputBridge::BeginCoreSession() {
+   return true;
+ }
+ 
+-void TextInputBridge::EndCoreSession() {
++void TextInputBridge::EndCoreSession(CompositionEndPolicy policy) {
++  // Platform session endings keep provisional text. Admission changes explicitly
++  // restore the composition baseline before ending the core session.
++  if (policy == CompositionEndPolicy::Cancel) CancelComposition();
+   const auto session = std::exchange(core_session_id_, 0);
+   if (session != 0) {
+     const auto result = core_->endImeSession(session);
+@@ -187,7 +207,7 @@ void TextInputBridge::EndCoreSession() {
+ 
+ TextInputState TextInputBridge::BeginTextInput(TextInputSessionId session) {
+   if (!dispatch_) return TextInputState{session, revision_, content_revision_};
+-  EndCoreSession();
++  EndCoreSession(CompositionEndPolicy::Finish);
+   session_id_ = session;
+   if (dispatch_ && document_ && !core_->isReadOnly()) BeginCoreSession();
+   return State();
+@@ -197,7 +217,7 @@ void TextInputBridge::EndTextInput(TextInputSessionId session, TextInputEndReaso
+   if (session == 0 || session != session_id_) return;
+   session_id_ = 0;
+   retired_state_.reset();
+-  EndCoreSession();
++  EndCoreSession(CompositionEndPolicy::Finish);
+ }
+ 
+ TextInputApplyResult TextInputBridge::ApplyTextInput(const TextInputCommandBatch& batch) {
+@@ -207,7 +227,7 @@ TextInputApplyResult TextInputBridge::ApplyTextInput(const TextInputCommandBatch
+   if (core_->isReadOnly()) {
+     return {TextInputResultCode::ReadOnly};
+   }
+-  if (batch.commands.empty() || !BeginCoreSession()) {
++  if (!input_enabled_ || batch.commands.empty() || !BeginCoreSession()) {
+     return {TextInputResultCode::Rejected};
+   }
+   se::ImeCommandBatch request;
+diff --git a/src/codeeditor/text_input_bridge.h b/src/codeeditor/text_input_bridge.h
+index 2882a40..4a1518e 100644
+--- a/src/codeeditor/text_input_bridge.h
++++ b/src/codeeditor/text_input_bridge.h
+@@ -18,6 +18,8 @@ class TextInputBridge final : public TextInputClient {
+   void Detach();
+   void OnAction(const sweeteditor::EditorActionResult& result);
+   void SetCaretWidth(float width);
++  void SetInputEnabled(bool enabled);
++  bool CancelComposition();
+   [[nodiscard]] bool IsActive() const noexcept { return dispatch_ && session_id_ != 0; }
+ 
+   TextInputConfiguration Configuration() const override;
+@@ -31,8 +33,9 @@ class TextInputBridge final : public TextInputClient {
+   void EndTextInput(TextInputSessionId session, TextInputEndReason reason) override;
+ 
+  private:
++  enum class CompositionEndPolicy { Finish, Cancel };
+   bool BeginCoreSession();
+-  void EndCoreSession();
++  void EndCoreSession(CompositionEndPolicy policy);
+   [[nodiscard]] bool Matches(TextInputSessionId session) const noexcept;
+ 
+   std::shared_ptr<sweeteditor::EditorCore> core_;
+@@ -47,6 +50,7 @@ class TextInputBridge final : public TextInputClient {
+   std::uint64_t revision_ = 0;
+   std::uint64_t content_revision_ = 0;
+   float caret_width_ = 2.0F;
++  bool input_enabled_ = true;
+ };
+ 
+ }  // namespace huxerui::codeeditor::detail

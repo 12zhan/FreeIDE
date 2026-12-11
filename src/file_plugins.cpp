@@ -16,7 +16,7 @@ namespace hpk = huxerui::pluginkit;
 using freeide::plugins::FileHandlers;
 using freeide::plugins::IconThemes;
 using freeide::plugins::SidePanelSide;
-constexpr auto side_panel_release_timeout = std::chrono::seconds(2);
+constexpr auto extension_release_timeout = std::chrono::seconds(2);
 constexpr std::size_t max_preview_size = 8 * 1024 * 1024;
 
 std::string LowerAscii(std::string_view value) {
@@ -70,6 +70,32 @@ SidePanelInfo ReadSidePanel(const hpk::ExtensionInfo& extension) {
   return {extension.PluginId() + ':' + id, title, side == "left" ? SidePanelSide::Left : SidePanelSide::Right, icon};
 }
 
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+bool IsMetadataText(std::string_view text, std::size_t max_size) {
+  return text.size() <= max_size && text.find_first_not_of(' ') != std::string_view::npos &&
+      std::ranges::none_of(text, [](unsigned char c) { return c < 0x20 || c == 0x7f; });
+}
+
+PluginSettingsPageInfo ReadSettingsPage(const hpk::ExtensionInfo& extension) {
+  const auto metadata = nlohmann::json::parse(extension.metadata_json.value_or("{}"));
+  const auto id = metadata.value("id", std::string{});
+  const auto title = metadata.value("title", std::string{});
+  auto keywords = metadata.value("keywords", std::vector<std::string>{});
+  if (!freeide::plugins::detail::IsIdentity(id)) {
+    throw std::invalid_argument("A settings page needs a valid id containing lowercase ASCII letters, digits, '.', '_' or '-'.");
+  }
+  if (!IsMetadataText(title, 128)) {
+    throw std::invalid_argument("A settings page needs a single-line title of at most 128 UTF-8 bytes.");
+  }
+  if (keywords.size() > 32 || std::ranges::any_of(keywords, [](const auto& keyword) {
+        return !IsMetadataText(keyword, 128);
+      })) {
+    throw std::invalid_argument("A settings page may declare at most 32 single-line search keywords of 1 to 128 UTF-8 bytes.");
+  }
+  return {extension.PluginId() + ':' + id, title, std::move(keywords)};
+}
+#endif
+
 std::size_t MatchLength(const FilePluginRule& rule, std::string_view name) {
   std::size_t length = 0;
   for (const auto& suffix : rule.suffixes) {
@@ -85,9 +111,23 @@ FilePlugins::FilePlugins(const huxerui::File& profile, huxerui::TaskScope tasks)
 }
 
 void RegisterFilePluginContracts(hpk::PluginManager& manager) {
+  // PluginKit calls this policy on private snapshots, including pending upgrades at startup.
+  // Metadata validation is stateless and safe for overlapping background invocations.
+  manager.SetPackageVerifier([](const hpk::PackageVerificationSource& source) -> hpk::PackageVerification {
+    try {
+      ValidateFilePlugin(source.package);
+      return {.accepted = true, .message = {}};
+    } catch (const std::exception& error) {
+      return {.accepted = false, .message = error.what()};
+    }
+  });
   manager.RegisterExtensionPoint(FileHandlers);
   manager.RegisterExtensionPoint(IconThemes);
   manager.RegisterExtensionPoint(freeide::plugins::SidePanels);
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+  manager.RegisterExtensionPoint(freeide::plugins::EditorExtensions);
+  manager.RegisterExtensionPoint(freeide::plugins::SettingsPages);
+#endif
 }
 
 void ValidateFilePlugin(const hpk::PackageInfo& package) {
@@ -96,6 +136,9 @@ void ValidateFilePlugin(const hpk::PackageInfo& package) {
     throw std::invalid_argument("Choose a native FreeIDE plugin package.");
   }
   std::set<std::string> panel_ids;
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+  std::set<std::string> settings_ids;
+#endif
   for (const auto& extension : package.extensions) {
     if (extension.Point() == FileHandlers.id) {
       (void)ReadRule(extension);
@@ -104,6 +147,15 @@ void ValidateFilePlugin(const hpk::PackageInfo& package) {
       if (!panel_ids.insert(panel.id).second) {
         throw std::invalid_argument("Duplicate side panel id: " + panel.id);
       }
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+    } else if (extension.Point() == freeide::plugins::EditorExtensions.id) {
+      // Editor extensions need no metadata; each factory creates one instance per editor mount.
+    } else if (extension.Point() == freeide::plugins::SettingsPages.id) {
+      const auto page = ReadSettingsPage(extension);
+      if (!settings_ids.insert(page.id).second) {
+        throw std::invalid_argument("Duplicate settings page id: " + page.id);
+      }
+#endif
     } else if (extension.Point() != IconThemes.id) {
       throw std::invalid_argument("Unsupported extension point: " + extension.Point());
     }
@@ -122,30 +174,44 @@ huxerui::Task<void> FilePlugins::Initialize() {
   ready = true;
 }
 
-hpk::PackageInfo InspectFilePlugin(const huxerui::File& directory) {
-  auto package = hpk::PluginManager::InspectPackage(directory);
-  ValidateFilePlugin(package);
-  return package;
+huxerui::Task<hpk::PackageInspection> InspectFilePlugin(std::shared_ptr<hpk::PluginManager> manager,
+                                                       huxerui::File source) {
+  auto inspection = co_await manager->InspectPackage(std::move(source));
+  ValidateFilePlugin(inspection.package);
+  co_return inspection;
 }
 
-huxerui::Task<hpk::UpgradeStatus> CommitFilePlugin(std::shared_ptr<hpk::PluginManager> manager, huxerui::File directory,
-                                                std::string digest, std::optional<std::string> installed_digest) {
+huxerui::Task<hpk::UpgradeStatus> CommitFilePlugin(std::shared_ptr<hpk::PluginManager> manager, huxerui::File source,
+                                                hpk::PackageApproval approval,
+                                                std::optional<std::string> installed_digest) {
   if (installed_digest) {
-    hpk::UpgradeApproval approval{.expected_digest = std::move(*installed_digest), .approved_digest = std::move(digest)};
-    co_return co_await manager->UpgradePackage(std::move(directory), std::move(approval));
+    hpk::UpgradeApproval upgrade{.expected_digest = std::move(*installed_digest), .replacement = std::move(approval)};
+    co_return co_await manager->UpgradePackage(std::move(source), std::move(upgrade));
   }
-  co_await huxerui::RunWorker([](std::shared_ptr<hpk::PluginManager> owner, huxerui::File path, std::string approved) {
-    owner->InstallPackage(path, approved, {.mode = hpk::ExecutionMode::InProcess});
-  }, std::move(manager), std::move(directory), std::move(digest));
+  co_await manager->InstallPackage(std::move(source), std::move(approval), {.mode = hpk::ExecutionMode::InProcess});
   co_return hpk::UpgradeStatus::Applied;
 }
 
-huxerui::Task<hpk::UpgradeStatus> FilePlugins::Install(huxerui::File directory, std::string digest,
+huxerui::Task<hpk::UpgradeStatus> FilePlugins::Install(huxerui::File source, hpk::PackageApproval approval,
                                                       std::optional<std::string> installed_digest) {
   const auto owner = shared_from_this();
-  const auto result = co_await CommitFilePlugin(std::shared_ptr<hpk::PluginManager>(owner, &owner->manager),
-                                               std::move(directory), std::move(digest),
-                                               std::move(installed_digest));
+  if (installed_digest) {
+    const auto installed = std::ranges::find_if(catalog_, [&](const auto& plugin) {
+      return plugin.package.digest == *installed_digest;
+    });
+    if (installed == catalog_.end()) throw std::runtime_error("The installed plugin changed. Refresh before upgrading it.");
+    const auto plugin_id = installed->package.id;
+    co_await WaitForExtensions(plugin_id);
+    ReleaseIconThemes();
+  }
+  hpk::UpgradeStatus result;
+  try {
+    result = co_await CommitFilePlugin(std::shared_ptr<hpk::PluginManager>(owner, &owner->manager),
+                                      std::move(source), std::move(approval), std::move(installed_digest));
+  } catch (...) {
+    Refresh();
+    throw;
+  }
   Refresh();
   co_return result;
 }
@@ -158,7 +224,13 @@ const std::vector<hpk::PluginInfo>& FilePlugins::Catalog() const {
 void FilePlugins::Refresh() {
   catalog_ = manager.ListPlugins();
   std::vector<FilePluginRule> rules;
-  for (const auto& extension : manager.ListExtensions(FileHandlers)) rules.push_back(ReadRule(extension));
+  for (const auto& extension : manager.ListExtensions(FileHandlers)) {
+    try {
+      rules.push_back(ReadRule(extension));
+    } catch (const std::exception& error) {
+      startup_error = extension.PluginId() + ": " + error.what();
+    }
+  }
   std::ranges::stable_sort(rules, {}, [](const FilePluginRule& rule) { return rule.extension.PluginId(); });
   rules_ = std::move(rules);
 
@@ -177,6 +249,30 @@ void FilePlugins::Refresh() {
   }
   side_panels_ = std::move(panels);
   side_panel_factories_ = std::move(panel_factories);
+
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+  // ListExtensions returns enabled factories only. Keep catalog refresh lazy for desktop views.
+  auto editors = manager.ListExtensions(freeide::plugins::EditorExtensions);
+  std::ranges::stable_sort(editors, {}, [](const auto& extension) { return extension.PluginId(); });
+  editor_factories_ = std::move(editors);
+
+  std::vector<PluginSettingsPageInfo> pages;
+  decltype(settings_page_factories_) page_factories;
+  for (const auto& extension : manager.ListExtensions(freeide::plugins::SettingsPages)) {
+    try {
+      auto page = ReadSettingsPage(extension);
+      if (!page_factories.try_emplace(page.id, extension).second) {
+        throw std::invalid_argument("Duplicate settings page id: " + page.id);
+      }
+      pages.push_back(std::move(page));
+    } catch (const std::exception& error) {
+      startup_error = extension.PluginId() + ": " + error.what();
+    }
+  }
+  std::ranges::sort(pages, {}, &PluginSettingsPageInfo::id);
+  settings_pages_ = std::move(pages);
+  settings_page_factories_ = std::move(page_factories);
+#endif
 
   ReleaseIconThemes();
   for (const auto& theme : manager.ListExtensions(IconThemes)) {
@@ -221,33 +317,73 @@ const std::vector<SidePanelInfo>& FilePlugins::SidePanels() const {
   return side_panels_;
 }
 
-std::shared_ptr<SidePanelHandle> FilePlugins::CreateSidePanel(std::string_view id) {
+bool FilePlugins::CanCreateExtensions() const {
   const auto work = package_work.Get();
-  if (!ready.Get() || work == PackageWork::Changing || work == PackageWork::Installing) return {};
+  return ready.Get() && (work == PackageWork::Idle || work == PackageWork::Inspecting);
+}
+
+std::shared_ptr<SidePanelHandle> FilePlugins::CreateSidePanel(std::string_view id) {
+  if (!CanCreateExtensions()) return {};
   const auto found = side_panel_factories_.find(id);
   if (found == side_panel_factories_.end()) return {};
 
   const auto& extension = found->second;
-  auto& handles = side_panel_handles_[extension.PluginId()];
+  auto& handles = extension_handles_[extension.PluginId()];
   std::erase_if(handles, [](const auto& handle) { return handle.expired(); });
   auto handle = std::make_shared<SidePanelHandle>(manager.CreateExtension(freeide::plugins::SidePanels, extension));
   handles.emplace_back(handle);
   return handle;
 }
 
-huxerui::Task<void> FilePlugins::WaitForSidePanels(std::string plugin_id) {
-  const auto deadline = std::chrono::steady_clock::now() + side_panel_release_timeout;
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+const std::vector<PluginSettingsPageInfo>& FilePlugins::SettingsPages() const {
+  (void)revision.Get();
+  return settings_pages_;
+}
+
+std::vector<std::pair<std::string, std::shared_ptr<EditorHandle>>> FilePlugins::CreateEditorExtensions() {
+  std::vector<std::pair<std::string, std::shared_ptr<EditorHandle>>> result;
+  if (!CanCreateExtensions()) return result;
+  for (const auto& extension : editor_factories_) {
+    try {
+      auto& handles = extension_handles_[extension.PluginId()];
+      std::erase_if(handles, [](const auto& handle) { return handle.expired(); });
+      auto handle = std::make_shared<EditorHandle>(manager.CreateExtension(freeide::plugins::EditorExtensions, extension));
+      handles.emplace_back(handle);
+      result.emplace_back(extension.PluginId(), std::move(handle));
+    } catch (const std::exception& error) {
+      startup_error = extension.PluginId() + ": " + error.what();
+    }
+  }
+  return result;
+}
+
+std::shared_ptr<SettingsPageHandle> FilePlugins::CreateSettingsPage(std::string_view id) {
+  if (!CanCreateExtensions()) return {};
+  const auto found = settings_page_factories_.find(id);
+  if (found == settings_page_factories_.end()) return {};
+  const auto& extension = found->second;
+  auto& handles = extension_handles_[extension.PluginId()];
+  std::erase_if(handles, [](const auto& handle) { return handle.expired(); });
+  auto handle = std::make_shared<SettingsPageHandle>(manager.CreateExtension(freeide::plugins::SettingsPages, extension));
+  handles.emplace_back(handle);
+  return handle;
+}
+#endif
+
+huxerui::Task<void> FilePlugins::WaitForExtensions(std::string plugin_id) {
+  const auto deadline = std::chrono::steady_clock::now() + extension_release_timeout;
   for (;;) {
-    const auto found = side_panel_handles_.find(plugin_id);
-    if (found == side_panel_handles_.end()) co_return;
+    const auto found = extension_handles_.find(plugin_id);
+    if (found == extension_handles_.end()) co_return;
     auto& handles = found->second;
     std::erase_if(handles, [](const auto& handle) { return handle.expired(); });
     if (handles.empty()) {
-      side_panel_handles_.erase(found);
+      extension_handles_.erase(found);
       co_return;
     }
     if (std::chrono::steady_clock::now() >= deadline) {
-      throw std::runtime_error(plugin_id + ": timed out waiting for its side panels to detach.");
+      throw std::runtime_error(plugin_id + ": timed out waiting for its extension views and editor handles to detach.");
     }
     // Let the UI reconcile and release its views before PluginKit stops the package.
     co_await huxerui::Delay(std::chrono::milliseconds(16));
@@ -259,7 +395,7 @@ void FilePlugins::ReleaseIconThemes() {
 }
 
 huxerui::Task<void> FilePlugins::SetEnabled(std::string id, bool enabled) {
-  if (!enabled) co_await WaitForSidePanels(id);
+  if (!enabled) co_await WaitForExtensions(id);
   ReleaseIconThemes();
   try {
     co_await manager.SetEnabled(id, enabled);
@@ -271,7 +407,7 @@ huxerui::Task<void> FilePlugins::SetEnabled(std::string id, bool enabled) {
 }
 
 huxerui::Task<void> FilePlugins::Uninstall(std::string id, std::string digest) {
-  co_await WaitForSidePanels(id);
+  co_await WaitForExtensions(id);
   ReleaseIconThemes();
   try {
     co_await manager.UninstallPackage(id, digest);
@@ -301,7 +437,7 @@ huxerui::Task<std::optional<std::string>> FilePlugins::Open(FileSource source) {
     bytes.append(reinterpret_cast<const char*>(chunk.Value().data()), chunk.Value().size());
   }
   // Wait without taking PluginKit's catalog lock while the installer holds it on a worker.
-  while (package_work.Get() == PackageWork::Installing) {
+  while (package_work.Get() == PackageWork::Installing || package_work.Get() == PackageWork::Changing) {
     co_await huxerui::Delay(std::chrono::milliseconds(20));
   }
   // Read the live catalog after I/O so an intervening disable or uninstall takes effect.

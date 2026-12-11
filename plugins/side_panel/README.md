@@ -16,7 +16,12 @@ cmake -S plugins/side_panel -B build/windows-side-panel `
 cmake --build build/windows-side-panel --config Release --target freeide-side-panel-package
 ```
 
-Run `python3 plugin-sdk/pack_fpk.py build/windows-side-panel/packages/freeide-side-panel/Release side-panel-windows.fpk`.
+Create the distribution bundle with the Windows SDK's native tool:
+
+```powershell
+& "$PWD/build/windows/plugin-sdk/FreeIDE/Release/hpk.exe" bundle `
+  build/windows-side-panel/packages/freeide-side-panel/Release --output side-panel-windows.hpk
+```
 
 ## Android
 
@@ -32,11 +37,20 @@ cmake -S plugins/side_panel -B build/android-side-panel -G Ninja \
 cmake --build build/android-side-panel --target freeide-side-panel-package
 ```
 
-Run `python3 plugin-sdk/pack_fpk.py build/android-side-panel/packages/freeide-side-panel/RelWithDebInfo side-panel-android.fpk` and copy the resulting file to your device. To target `x86_64`, use that ABI and the corresponding host SDK output.
+Run the upstream `hpk` tool for your build machine, then copy the bundle to your device:
+
+```sh
+hpk bundle build/android-side-panel/packages/freeide-side-panel/RelWithDebInfo \
+  --output side-panel-android.hpk
+```
+
+On Windows, use the SDK's `hpk.exe`. To target `x86_64`, use that ABI and the corresponding host SDK output.
 
 ## Install and try it
 
-Open **File actions → Plugins → Install plugin…**, choose the `.fpk` for your platform, and approve it. Open both counters and increment each independently. Disable or remove the package with a panel open to exercise detachment.
+The generated package directory uses native schema-1 `plugin.json`; the distribution bundle has root `bundle.json`. FreeIDE 0.2.0 does not accept old `.fpk` archives; rebuild with the matching SDK.
+
+Open **File actions → Plugins → Install plugin…**, choose the `.hpk` bundle for your platform, and approve it. Open both counters and increment each independently. Disable or remove the package with a panel open to exercise detachment.
 
 ## Author a panel
 

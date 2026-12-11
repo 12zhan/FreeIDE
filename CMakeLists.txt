@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.24)
 
 # CMake initializes Apple deployment defaults during the first project() call.
 # Explicit settings and toolchains retain ownership of their target platform.
@@ -8,9 +8,11 @@ if (CMAKE_HOST_APPLE AND (NOT CMAKE_SYSTEM_NAME OR CMAKE_SYSTEM_NAME STREQUAL "D
     set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS deployment target")
 endif ()
 
-project(FreeIDE VERSION 0.1.0 LANGUAGES NONE)
+project(FreeIDE VERSION 0.2.0 LANGUAGES NONE)
 
 option(FREEIDE_BUILD_TESTS "Build FreeIDE C++ tests" OFF)
+# Linux desktop hosting is opt-in until its SDK/ABI is published for plugins.
+option(FREEIDE_ENABLE_DESKTOP_PLUGINS "Enable experimental Linux desktop plugin hosting" OFF)
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
 if (HUXERUI_PROJECT_PLAN_ONLY)
     return()
@@ -108,6 +110,7 @@ endfunction()
 freeide_resolve_editor_source(CODEEDITOR Lib-CodeEditor "third_party/Lib-CodeEditor"
         https://github.com/HuxerUI/Lib-CodeEditor.git 4e67fd0c33a927f49727f22b90b02862ddd7d3ab
         freeide_codeeditor_source_dir 3dparty/SweetEditor 3dparty/SweetLine)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CodeEditorModalInput.cmake")
 if (NOT EXISTS "${freeide_codeeditor_source_dir}/3dparty/SweetEditor/CMakeLists.txt")
     message(FATAL_ERROR "Lib-CodeEditor at '${freeide_codeeditor_source_dir}' is missing SweetEditor. "
             "Run git submodule update --init --recursive in the Lib-CodeEditor checkout.")
@@ -205,7 +208,8 @@ file(CONFIGURE OUTPUT "${folio_syntax_include}/freeide_syntax_profiles.inc"
         CONTENT "@profile_data@\nconstexpr SyntaxProfile profiles[]{\n@profiles@};\n" @ONLY)
 
 # The Android shell's library graph is configured without the Android toolchain.
-if (WIN32 OR ANDROID OR HUXERUI_LIBRARY_GRAPH_ONLY)
+if (WIN32 OR ANDROID OR HUXERUI_LIBRARY_GRAPH_ONLY OR
+        (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND FREEIDE_ENABLE_DESKTOP_PLUGINS))
     include(plugin-sdk/PluginKitHost.cmake)
 endif ()
 

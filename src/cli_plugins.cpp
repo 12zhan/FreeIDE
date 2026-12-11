@@ -3,10 +3,8 @@
 #if defined(_WIN32) && defined(FREEIDE_HAS_PLUGINKIT)
 
 #include <algorithm>
-#include <array>
 #include <condition_variable>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <ostream>
 #include <queue>
@@ -16,7 +14,6 @@
 #include <huxerui/pluginkit/plugin.h>
 
 #include "file_plugins.h"
-#include "fpk_archive.h"
 
 // The pinned HuxerUI Windows SDK exports the GUI's directory resolver.
 namespace huxerui::detail {
@@ -63,29 +60,14 @@ class CliRuntime final : public Runtime {
   bool stopped_ = false;
 };
 
-bool IsFpkPath(std::string_view value) {
-  constexpr std::string_view extension = ".fpk";
+bool IsHpkPath(std::string_view value) {
+  constexpr std::string_view extension = ".hpk";
   if (value.size() < extension.size() || value.starts_with('-') || value.find("://") != std::string_view::npos) {
     return false;
   }
   return std::ranges::equal(value.substr(value.size() - extension.size()), extension, [](char actual, char expected) {
     return actual == expected || ('A' <= actual && actual <= 'Z' && actual - 'A' + 'a' == expected);
   });
-}
-
-fpk::Archive ReadLocalArchive(const std::filesystem::path& path) {
-  std::ifstream input(path, std::ios::binary);
-  if (!input) throw std::runtime_error("Cannot open the .fpk file");
-  std::array<char, 64 * 1024> buffer;
-  std::vector<std::uint8_t> bytes;
-  while (input.read(buffer.data(), buffer.size()) || input.gcount() > 0) {
-    const auto length = static_cast<std::size_t>(input.gcount());
-    if (length > fpk::kMaxArchiveBytes - bytes.size()) throw std::runtime_error(".fpk exceeds 128 MiB");
-    const auto* first = reinterpret_cast<const std::uint8_t*>(buffer.data());
-    bytes.insert(bytes.end(), first, first + length);
-  }
-  if (input.bad() || !input.eof()) throw std::runtime_error("Cannot read the .fpk file");
-  return fpk::Archive::Read(std::move(bytes));
 }
 
 enum class Command { List, Install, Update };
@@ -105,12 +87,14 @@ Task<void> RunCommand(Command command, std::string operand, std::ostream& out, b
     co_return;
   }
 
-  const auto archive = ReadLocalArchive(std::filesystem::path(std::u8string(operand.begin(), operand.end())));
-  const auto root_path = directories.temporary_directory.Path();
-  const auto staged = archive.ExtractForHost(std::filesystem::path(std::u8string(root_path.begin(), root_path.end())),
-                                             FREEIDE_PLUGIN_TARGET, hpk::detail::CppAbi);
-  const File directory(staged.Path().u8string());
-  const auto package = InspectFilePlugin(directory);
+  const auto path = std::filesystem::path(std::u8string(operand.begin(), operand.end()));
+  if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("Choose a local .hpk file");
+  const File source(path.u8string());
+  const auto inspection = co_await InspectFilePlugin(manager, source);
+  if (!inspection.approval) {
+    throw std::runtime_error(inspection.verification ? inspection.verification->message : "Package approval is unavailable");
+  }
+  const auto& package = inspection.package;
   const auto existing = std::ranges::find_if(installed, [&](const auto& entry) { return entry.package.id == package.id; });
   std::optional<std::string> installed_digest;
   if (command == Command::Update) {
@@ -120,7 +104,7 @@ Task<void> RunCommand(Command command, std::string operand, std::ostream& out, b
   } else if (existing != installed.end() && existing->package.digest != package.digest) {
     throw std::runtime_error("Plugin already installed. Use " + std::string(kPluginUpdate) + ".");
   }
-  const auto result = co_await CommitFilePlugin(std::move(manager), directory, package.digest, std::move(installed_digest));
+  const auto result = co_await CommitFilePlugin(std::move(manager), source, *inspection.approval, std::move(installed_digest));
   out << package.id << '\t' << package.version << '\n';
   if (result == hpk::UpgradeStatus::RestartRequired) {
     out << (chinese ? "打开 FreeIDE 以应用插件更新。\n" : "Launch FreeIDE to apply the plugin update.\n");
@@ -150,7 +134,7 @@ int HandleCliPlugin(const std::vector<std::string_view>& args, std::ostream& out
   if (args.size() == 2 && args[1] == "list") {
     command = Command::List;
   } else if (args.size() == 4 && (args[1] == "install" || args[1] == "update") && args[3] == "--yes" &&
-             IsFpkPath(args[2])) {
+             IsHpkPath(args[2])) {
     command = args[1] == "install" ? Command::Install : Command::Update;
     operand = args[2];
   } else {

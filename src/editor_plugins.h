@@ -1,0 +1,39 @@
+#pragma once
+
+#include <huxerui/codeeditor.h>
+#include <huxerui/task.h>
+#include <memory>
+#include <string>
+#include "file_plugins.h"
+
+namespace folio {
+
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+struct EditorPluginService {
+  std::shared_ptr<FilePlugins> plugins;
+  std::function<bool(const huxerui::KeyEvent&)> focused_editor_key;
+};
+huxerui::View PluginSettingsContent(std::shared_ptr<FilePlugins> plugins, std::string id);
+
+// Snapshots contain host activation wrappers, never a copied plugin callback.
+using EditorStatusItem = freeide::plugins::StatusItem;
+
+class EditorPluginMount {
+public:
+  EditorPluginMount(std::shared_ptr<FilePlugins> plugins, huxerui::codeeditor::EditorController editor);
+  ~EditorPluginMount();
+  EditorPluginMount(const EditorPluginMount&) = delete;
+  bool HandleKey(const huxerui::KeyEvent& event);
+  std::string Status() const;
+  // Reading during composition subscribes to each session's reactive entries.
+  std::vector<EditorStatusItem> StatusItems() const;
+  bool TextInputEnabled() const;
+  void Detach();
+private:
+  class Session;
+  std::vector<std::shared_ptr<Session>> sessions_;
+  std::vector<std::shared_ptr<EditorHandle>> handles_;
+};
+#endif
+
+} // namespace folio

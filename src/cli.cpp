@@ -80,9 +80,9 @@ void PrintHelp(std::ostream& out, std::string_view program, CliLocale locale) {
   out << "  " << kPluginList << "\n      " << (zh ? "列出已安装的插件。\n" : "List installed plugins.\n")
       << "  " << kPluginBrowse << "\n      " << (zh ? "输出 Free-IDE GitHub 组织的网址。\n" : "Print the Free-IDE GitHub organization URL.\n")
       << "  " << kPluginInstall << "\n      "
-      << (zh ? "从本地 .fpk 文件安装插件。\n" : "Install a plugin from a local .fpk file.\n")
+      << (zh ? "从本地 .hpk 文件安装插件。\n" : "Install a plugin from a local .hpk file.\n")
       << "  " << kPluginUpdate << "\n      "
-      << (zh ? "使用本地 .fpk 文件为已安装的插件准备更新。\n" : "Stage an update for an installed plugin from a local .fpk file.\n");
+      << (zh ? "使用本地 .hpk 文件为已安装的插件准备更新。\n" : "Stage an update for an installed plugin from a local .hpk file.\n");
 #endif
 }
 
@@ -97,8 +97,8 @@ void PrintAgentGuide(std::ostream& out, std::string_view program, CliLocale loca
       << (zh ? "输出 Free-IDE GitHub 组织的网址。\n" : "prints the Free-IDE GitHub organization URL.\n")
       << "- `" << program << ' ' << kPluginInstall << "`\n"
       << "- `" << program << ' ' << kPluginUpdate << "`\n"
-      << (zh ? "  插件安装和更新须使用本地 `.fpk` 文件并显式传入 `--yes`。请仅安装可信任的原生插件。\n"
-             : "  Installation and updates require a local `.fpk` file and explicit `--yes`. Install native plugins only from sources you trust.\n");
+      << (zh ? "  插件安装和更新须使用本地 `.hpk` 文件并显式传入 `--yes`。请仅安装可信任的原生插件。\n"
+             : "  Installation and updates require a local `.hpk` file and explicit `--yes`. Install native plugins only from sources you trust.\n");
 #endif
   out << (zh ? "- 退出码 0 表示成功，1 表示操作失败，2 表示用法错误。\n"
              : "- Exit code 0 indicates success, 1 an operation failure, and 2 a usage error.\n");

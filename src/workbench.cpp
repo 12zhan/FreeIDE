@@ -27,14 +27,14 @@
 #include "drop_feedback.h"
 #include "file_open.h"
 #include "file_plugins.h"
+#include "editor_plugins.h"
 #ifdef FREEIDE_HAS_PLUGINKIT
-#include "fpk_archive.h"
+#include <array>
+#include <random>
 #include "project_panel_layout.h"
 #include "plugin_install_ui.h"
 #include "web_url.h"
 #include <freeide_file_handler.h>
-#include <huxerui/pluginkit/plugin.h>
-#include <nlohmann/json.hpp>
 #endif
 #include "labels.h"
 #include "settings.h"
@@ -563,6 +563,10 @@ struct OpenedDocument {
 using OpenResult = std::variant<OpenedDocument, OpenFailure>;
 using LoadedDocument = std::variant<std::shared_ptr<const SavedDocument>, OpenFailure>;
 
+#ifdef FREEIDE_HAS_PLUGINKIT
+struct PluginSourceSnapshot;
+#endif
+
 class WorkbenchActions {
 public:
   std::shared_ptr<FolioState> folio;
@@ -591,7 +595,7 @@ public:
 #ifdef FREEIDE_HAS_PLUGINKIT
   void ShowPlugins() const;
   void PickPlugin() const;
-  Task<void> ConfirmPluginBytes(std::vector<std::uint8_t> bytes, std::string filename) const;
+  Task<void> ConfirmPluginSource(std::shared_ptr<const PluginSourceSnapshot> source, std::string filename) const;
   void ConfirmRemovePlugin(std::shared_ptr<FilePlugins> plugins, std::string id, std::string digest) const;
 #endif
   void DetachTab(const EditorTabDrag& drag) const;
@@ -1787,105 +1791,114 @@ void WorkbenchActions::ShowPlugins() const {
   ShowSettings("plugins-options");
 }
 
+struct PluginSourceSnapshot {
+  File directory;
+  File bundle;
+
+  explicit PluginSourceSnapshot(File owned_directory)
+      : directory(std::move(owned_directory)), bundle(directory.Child("package.hpk")) {}
+  PluginSourceSnapshot(const PluginSourceSnapshot&) = delete;
+  PluginSourceSnapshot& operator=(const PluginSourceSnapshot&) = delete;
+  ~PluginSourceSnapshot() { (void)directory.DeleteRecursively(); }
+};
+
 namespace {
 
-Task<std::vector<std::uint8_t>> ReadPluginArchive(FileReference file, std::string invalid_name) {
-  auto name = file.Name();
-  std::ranges::transform(name, name.begin(), [](char c) {
-    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-  });
-  if (!name.ends_with(".fpk")) throw std::runtime_error(std::move(invalid_name));
-  const auto size = file.Size();
-  if (size && *size > fpk::kMaxArchiveBytes) throw std::runtime_error(".fpk exceeds 128 MiB");
-  auto stream = co_await file.OpenReadAsync();
-  if (!stream.Succeeded()) throw std::runtime_error(stream.Error().message);
-  std::vector<std::uint8_t> bytes;
-  if (size) bytes.reserve(static_cast<std::size_t>(*size));
-  for (;;) {
-    auto chunk = co_await stream.Value().ReadAsync(64 * 1024);
-    if (!chunk.Succeeded()) throw std::runtime_error(chunk.Error().message);
-    if (chunk.Value().empty()) break;
-    if (chunk.Value().size() > fpk::kMaxArchiveBytes - bytes.size()) throw std::runtime_error(".fpk exceeds 128 MiB");
-    const auto* first = reinterpret_cast<const std::uint8_t*>(chunk.Value().data());
-    bytes.insert(bytes.end(), first, first + chunk.Value().size());
+std::shared_ptr<const PluginSourceSnapshot> CreatePluginSnapshot(const File& temporary) {
+  // UUID v4 names plus exclusive creation prevent reuse of an existing directory.
+  std::random_device random;
+  std::array<unsigned char, 16> uuid{};
+  for (auto& byte : uuid) byte = static_cast<unsigned char>(random());
+  uuid[6] = (uuid[6] & 0x0f) | 0x40;
+  uuid[8] = (uuid[8] & 0x3f) | 0x80;
+  constexpr char hex[] = "0123456789abcdef";
+  std::string name = "freeide-plugin-";
+  for (std::size_t i = 0; i < uuid.size(); ++i) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) name += '-';
+    name += hex[uuid[i] >> 4];
+    name += hex[uuid[i] & 15];
   }
-  co_return bytes;
+  const auto directory = temporary.Child(name);
+  const auto utf8 = directory.Path();
+  const auto path = std::filesystem::path(std::u8string_view(
+      reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+  if (!std::filesystem::create_directory(path)) throw std::runtime_error("Cannot create private plugin storage");
+  auto snapshot = std::make_shared<const PluginSourceSnapshot>(directory);
+  std::filesystem::permissions(path, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
+  return snapshot;
 }
 
-PluginPackagePreview ReadPluginPreview(const fpk::Archive& archive, std::string filename) {
-  const auto manifest = nlohmann::json::parse(archive.ManifestForHost(
-      FREEIDE_PLUGIN_TARGET, huxerui::pluginkit::detail::CppAbi));
-  const auto id = manifest.at("id").get<std::string>();
-  const auto version = manifest.at("version").get<std::string>();
-  if (manifest.at("schema_version") != 1 || !freeide::plugins::detail::IsIdentity(id) ||
-      !freeide::plugins::detail::IsIdentity(version)) throw std::runtime_error("Invalid plugin manifest identity");
-  constexpr auto target = FREEIDE_PLUGIN_TARGET;
-  if (manifest.at("target") != target) throw std::runtime_error(std::string("Expected a plugin for ") + target);
-  const auto modes = manifest.at("execution_modes").get<std::vector<std::string>>();
-  if (std::ranges::find(modes, "in_process") == modes.end()) throw std::runtime_error("Expected an in-process plugin");
-  const auto& extensions = manifest.at("extensions");
-  if (!extensions.is_array() || extensions.empty() || extensions.size() > 256) {
-    throw std::runtime_error("Invalid plugin extension list");
+Task<std::shared_ptr<const PluginSourceSnapshot>> SnapshotPluginSource(
+    FileReference file, File temporary, std::string invalid_name) {
+  const auto name = LowerAscii(file.Name());
+  if (file.Type() != FileType::File || (!name.ends_with(".hpk") && !name.ends_with(".zip"))) {
+    throw std::runtime_error(std::move(invalid_name));
   }
-  PluginPackagePreview preview{std::move(filename), id, version, target, {}};
-  for (const auto& extension : extensions) {
-    const auto point = extension.at("point").get<std::string>();
-    if (point != freeide::plugins::SidePanels.id && point != freeide::plugins::IconThemes.id &&
-        point != freeide::plugins::FileHandlers.id) {
-      throw std::runtime_error("Unsupported extension point in plugin manifest");
-    }
-    preview.extensions.push_back(point);
+  constexpr std::uint64_t max_bytes = 8ULL * 1024 * 1024 * 1024;
+  const auto size = file.Size();
+  if (size && *size > max_bytes) throw std::runtime_error("Plugin bundle exceeds 8 GiB");
+  const auto snapshot = co_await RunWorker(CreatePluginSnapshot, temporary);
+  auto output = co_await RunWorker([](std::shared_ptr<const PluginSourceSnapshot> source) {
+    auto opened = source->bundle.OpenRandomAccess(FileAccessMode::WriteOnly, FileOpenMode::CreateNew);
+    if (!opened.Succeeded()) throw std::runtime_error(opened.Error().message);
+    return std::make_shared<RandomAccessStream>(std::move(opened.Value()));
+  }, snapshot);
+  auto input = co_await file.OpenReadAsync();
+  if (!input.Succeeded()) throw std::runtime_error(input.Error().message);
+  std::uint64_t written = 0;
+  for (;;) {
+    auto chunk = co_await input.Value().ReadAsync(64 * 1024);
+    if (!chunk.Succeeded()) throw std::runtime_error(chunk.Error().message);
+    if (chunk.Value().empty()) break;
+    if (chunk.Value().size() > max_bytes - written) throw std::runtime_error("Plugin bundle exceeds 8 GiB");
+    const auto length = chunk.Value().size();
+    co_await RunWorker([](std::shared_ptr<const PluginSourceSnapshot> source,
+                         std::shared_ptr<RandomAccessStream> stream, std::uint64_t offset, Bytes bytes) {
+      const auto result = stream->WriteAt(offset, bytes);
+      if (!result.Succeeded()) throw std::runtime_error(result.Error().message);
+    }, snapshot, output, written, std::move(chunk.Value()));
+    written += length;
   }
+  co_await RunWorker([](std::shared_ptr<const PluginSourceSnapshot> source,
+                       std::shared_ptr<RandomAccessStream> stream) {
+    const auto result = stream->Close();
+    if (!result.Succeeded()) throw std::runtime_error(result.Error().message);
+  }, snapshot, output);
+  co_return snapshot;
+}
+
+PluginPackagePreview ReadPluginPreview(const huxerui::pluginkit::PackageInspection& inspection, std::string filename) {
+  PluginPackagePreview preview{std::move(filename), inspection.package.id, inspection.package.version,
+                               inspection.target, {}};
+  for (const auto& extension : inspection.package.extensions) preview.extensions.push_back(extension.Point());
+  preview.bundle_targets = inspection.bundle_targets;
   return preview;
 }
 
-void PluginInstallLog(const State<PluginInstallStatus>& status, PluginInstallPhase phase, float progress, std::string line) {
+void PluginInstallLog(const State<PluginInstallStatus>& status, PluginInstallPhase phase, std::string line) {
   status.Update([&](PluginInstallStatus& next) {
     next.phase = phase;
-    next.progress = progress;
     if (next.log.size() == 50) next.log.erase(next.log.begin());
     next.log.push_back(std::move(line));
   });
 }
 
-Task<void> InstallPluginArchive(std::shared_ptr<FilePlugins> plugins, std::shared_ptr<const fpk::Archive> archive,
-                               File temporary, std::optional<std::string> installed_digest, TaskScope tasks,
-                               State<PluginInstallStatus> status,
-                               std::shared_ptr<Resources> resources) {
+Task<void> InstallPluginSource(std::shared_ptr<FilePlugins> plugins,
+                               std::shared_ptr<const PluginSourceSnapshot> source,
+                               huxerui::pluginkit::PackageApproval approval,
+                               std::optional<std::string> installed_digest,
+                               State<PluginInstallStatus> status, std::shared_ptr<Resources> resources) {
   const auto text = [&](StringVariant label) { return resources->GetString(label); };
   using Phase = PluginInstallPhase;
   plugins->startup_error.clear();
   try {
-    PluginInstallLog(status, Phase::Extracting, 0.0F, text(l10n::plugins_extracting));
-    const auto staging = co_await RunWorker([tasks, status](std::shared_ptr<const fpk::Archive> input, const File& directory) {
-      auto last_update = std::chrono::steady_clock::time_point{};
-      const auto path = directory.Path();
-      const auto utf8 = std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size());
-      return input->ExtractForHost(std::filesystem::path(utf8), FREEIDE_PLUGIN_TARGET,
-                                   huxerui::pluginkit::detail::CppAbi, [&](const fpk::Progress& update) {
-        const auto now = std::chrono::steady_clock::now();
-        if (update.files_done != update.files_total && now - last_update < 80ms) return;
-        last_update = now;
-        const float progress = update.bytes_total ? static_cast<float>(update.bytes_done) / update.bytes_total : 0.0F;
-        auto line = std::to_string(update.files_done) + "/" + std::to_string(update.files_total) + "  " +
-            std::string(update.path);
-        tasks.Post([status, progress, line = std::move(line)]() mutable {
-          if (status->phase == Phase::Extracting) {
-            PluginInstallLog(status, Phase::Extracting, progress, std::move(line));
-          }
-        });
-      });
-    }, archive, temporary);
-    const File path(staging.Path().u8string());
-    PluginInstallLog(status, Phase::Validating, 1.0F, text(l10n::plugins_validating));
-    const auto info = co_await RunWorker(InspectFilePlugin, path);
-    PluginInstallLog(status, Phase::Installing, 1.0F, text(l10n::plugins_installing));
-    const auto result = co_await plugins->Install(path, info.digest, std::move(installed_digest));
+    PluginInstallLog(status, Phase::Installing, text(l10n::plugins_installing));
+    const auto result = co_await plugins->Install(source->bundle, std::move(approval), std::move(installed_digest));
     const bool restart = result == huxerui::pluginkit::UpgradeStatus::RestartRequired;
-    PluginInstallLog(status, restart ? Phase::RestartRequired : Phase::Installed, 1.0F,
+    PluginInstallLog(status, restart ? Phase::RestartRequired : Phase::Installed,
                      text(restart ? l10n::plugins_restart_required : l10n::plugins_installed));
   } catch (const std::exception& error) {
-    PluginInstallLog(status, Phase::Failed, 0.0F, text(l10n::plugins_install_failed) + "\n" + error.what());
+    PluginInstallLog(status, Phase::Failed, text(l10n::plugins_install_failed) + "\n" + error.what());
   }
   plugins->package_work = FilePlugins::PackageWork::Idle;
 }
@@ -1897,7 +1910,7 @@ void WorkbenchActions::PickPlugin() const {
   using Work = FilePlugins::PackageWork;
   if (!Available() || !plugins || !plugins->ready.Get() || plugins->package_work.Get() != Work::Idle) return;
   Launch(true, [self = *this, plugins]() -> Task<void> {
-    FilePickerFilter filter{.name = self.resources->GetString(l10n::plugins_archive_type), .extensions = {"fpk"}};
+    FilePickerFilter filter{.name = self.resources->GetString(l10n::plugins_archive_type), .extensions = {"hpk", "zip"}};
     auto file = co_await self.picker->OpenFileAsync(std::move(filter));
     if (!file) {
       self.tasks.Post([self] { self.ShowPlugins(); });
@@ -1911,23 +1924,26 @@ void WorkbenchActions::PickPlugin() const {
       ~ResetInspection() { plugins->package_work = Work::Idle; }
     } reset{plugins};
     auto filename = file->Name();
-    auto bytes = co_await ReadPluginArchive(std::move(*file), self.resources->GetString(l10n::plugins_choose_archive));
-    co_await self.ConfirmPluginBytes(std::move(bytes), std::move(filename));
+    auto source = co_await SnapshotPluginSource(std::move(*file), *self.folio->temporary_directory,
+        self.resources->GetString(l10n::plugins_choose_archive));
+    co_await self.ConfirmPluginSource(std::move(source), std::move(filename));
   }, [self = *this](std::string error) {
     self.ShowChoices(l10n::plugins_title, std::move(error), {{l10n::close, [self] { self.ShowPlugins(); }}});
   });
 }
 
-Task<void> WorkbenchActions::ConfirmPluginBytes(std::vector<std::uint8_t> bytes, std::string filename) const {
+Task<void> WorkbenchActions::ConfirmPluginSource(std::shared_ptr<const PluginSourceSnapshot> source,
+                                                std::string filename) const {
   const auto self = *this;
   const auto plugins = folio->file_plugins;
-  if (!folio->temporary_directory) throw std::runtime_error("Temporary plugin storage is unavailable");
   using Work = FilePlugins::PackageWork;
-  auto [archive, preview] = co_await RunWorker([](std::vector<std::uint8_t> data, std::string name) {
-    auto input = std::make_shared<const fpk::Archive>(fpk::Archive::Read(std::move(data)));
-    auto preview = ReadPluginPreview(*input, std::move(name));
-    return std::pair{std::move(input), std::move(preview)};
-  }, std::move(bytes), std::move(filename));
+  auto inspection = co_await InspectFilePlugin(
+      std::shared_ptr<huxerui::pluginkit::PluginManager>(plugins, &plugins->manager), source->bundle);
+  if (!inspection.approval) {
+    throw std::runtime_error(inspection.verification && !inspection.verification->message.empty()
+        ? inspection.verification->message : "Plugin package was not approved by the host verifier");
+  }
+  auto preview = ReadPluginPreview(inspection, std::move(filename));
   std::optional<std::string> installed_digest;
   const auto& catalog = plugins->Catalog();
   const auto installed = std::ranges::find_if(catalog, [&](const auto& entry) { return entry.package.id == preview.id; });
@@ -1939,17 +1955,18 @@ Task<void> WorkbenchActions::ConfirmPluginBytes(std::vector<std::uint8_t> bytes,
     preview.installed_version = installed->package.version;
     installed_digest = installed->package.digest;
   }
-  const auto install = [self, plugins, archive, installed_digest, filename = preview.filename,
-                        temporary = *folio->temporary_directory] {
+  const auto install = [self, plugins, source, approval = *inspection.approval, installed_digest,
+                        filename = preview.filename] {
     if (plugins->package_work.Get() != Work::Idle) return;
     plugins->package_work = Work::Installing;
-    self.folio->plugin_install_status = PluginInstallStatus{.filename = filename};
+    self.folio->plugin_install_status = PluginInstallStatus{.filename = filename, .phase = PluginInstallPhase::Installing};
     self.ShowPlugins();
-    self.application_tasks.Launch(InstallPluginArchive(plugins, archive, temporary, installed_digest, self.application_tasks,
+    self.application_tasks.Launch(InstallPluginSource(plugins, source, approval, installed_digest,
         self.folio->plugin_install_status, self.resources));
   };
+  // Each callback retains the snapshot until the confirmation's UI callbacks are released.
   self.dialog.Show(PluginInstallConfirmation, std::move(preview),
-                   std::function<void()>([self] { self.ShowPlugins(); }), std::function<void()>(install));
+                   std::function<void()>([self, source] { self.ShowPlugins(); }), std::function<void()>(install));
 }
 
 void WorkbenchActions::ConfirmRemovePlugin(std::shared_ptr<FilePlugins> plugins, std::string id,
@@ -1980,6 +1997,17 @@ void WorkbenchActions::ShowSettings(std::string page) const {
 #ifdef FREEIDE_HAS_PLUGINKIT
   extra.push_back({"plugins-options", l10n::plugins_title, {l10n::plugins_install, "Material Icon Theme", "PluginKit"},
       [actions = *this](DialogContext context) { return PluginsPage(context, actions); }, true});
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+  if (const auto plugins = folio->file_plugins) {
+    for (const auto& metadata : plugins->SettingsPages()) {
+      std::vector<StringVariant> keywords;
+      keywords.reserve(metadata.keywords.size());
+      for (const auto& keyword : metadata.keywords) keywords.emplace_back(keyword);
+      extra.push_back({metadata.id, metadata.title, std::move(keywords),
+          [plugins, id = metadata.id](DialogContext) { return PluginSettingsContent(plugins, id); }});
+    }
+  }
+#endif
 #endif
   dialog.Show(SettingsDialog, std::move(extra), std::move(page));
 }
@@ -3766,6 +3794,9 @@ void InstallFolioWithWorkspace(ApplicationContext& context, std::shared_ptr<Work
 void InstallWorkbench(WindowContext& context) {
   InstallBrowser(context);
   const auto folio = UseService<FolioState>();
+#ifdef FREEIDE_HAS_DESKTOP_PLUGINS
+  context.Provide(std::make_shared<EditorPluginService>(EditorPluginService{folio->file_plugins, {}}));
+#endif
   auto workspace = std::exchange(folio->installing_detached, {});
   if (!workspace) workspace = std::make_shared<Workspace>();
   if (auto record = std::exchange(folio->installing, std::nullopt)) {

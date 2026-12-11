@@ -42,6 +42,12 @@ void GeneralCommands() {
               guide.out.find("FreeIDE help") != std::string::npos && guide.err.empty(), "agent guide missing");
   Require(help.out.find("plugin list") == std::string::npos && guide.out.find("plugin install") == std::string::npos,
           "build without PluginKit advertises plugin commands");
+  Require(help.out.find(".fpk") == std::string::npos && guide.out.find(".fpk") == std::string::npos,
+          "help must not advertise legacy plugin archives");
+  const auto plugin = Cli({"--lang=en", "plugin", "install", "example.hpk", "--yes"});
+  Require(plugin.code == 1 && plugin.out.empty() &&
+              plugin.err.find("plugin management is not enabled") != std::string::npos,
+          "build without PluginKit must reject plugin operations");
   Require(Cli({"--version"}).out == std::string("FreeIDE ") + FREEIDE_APP_VERSION + "\n", "wrong version output");
   Require(Cli({"--lang"}).code == 2, "missing language value must fail");
   Require(Cli({"--lang=xx", "help"}).code == 2, "unknown language must fail");

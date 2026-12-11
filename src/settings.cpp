@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <ranges>
 #include <stdexcept>
 
@@ -64,6 +65,48 @@ std::shared_ptr<const InstalledSyntax> ParseSyntax(std::string_view text) {
   return std::make_shared<const InstalledSyntax>(InstalledSyntax{name, std::move(suffixes), grammar, std::move(highlight)});
 }
 
+bool IsStatusPosition(std::string_view position) {
+  return position == "left" || position == "right" || position == "hidden";
+}
+
+bool IsStatusItemId(std::string_view id) {
+  return !id.empty() && id.size() <= 256 && std::ranges::none_of(id, [](unsigned char ch) {
+    return ch < 32 || ch == 127;
+  });
+}
+
+void NormalizeStatusBar(StatusBarSettings& settings) {
+  settings.left_limit = std::clamp(settings.left_limit, 0, 12);
+  settings.right_limit = std::clamp(settings.right_limit, 0, 12);
+  std::erase_if(settings.positions, [](const auto& entry) {
+    return !IsStatusItemId(entry.first) || !IsStatusPosition(entry.second);
+  });
+}
+
+void ReadStatusBar(std::string_view text, StatusBarSettings& settings) {
+  const auto json = nlohmann::json::parse(text, nullptr, false);
+  if (!json.is_object()) return;
+  const auto read_limit = [&json](const char* key, int& limit) {
+    const auto value = json.find(key);
+    if (value == json.end() || !value->is_number_integer()) return;
+    if (value->is_number_unsigned()) {
+      limit = static_cast<int>(std::min(value->get<std::uint64_t>(), std::uint64_t{12}));
+    } else {
+      limit = static_cast<int>(std::clamp(value->get<std::int64_t>(), std::int64_t{0}, std::int64_t{12}));
+    }
+  };
+  read_limit("left_limit", settings.left_limit);
+  read_limit("right_limit", settings.right_limit);
+  if (const auto positions = json.find("positions"); positions != json.end() && positions->is_object()) {
+    settings.positions.clear();
+    for (const auto& [id, value] : positions->items()) {
+      if (IsStatusItemId(id) && value.is_string() && IsStatusPosition(value.get_ref<const std::string&>())) {
+        settings.positions.emplace(id, value.get<std::string>());
+      }
+    }
+  }
+}
+
 void ReadChoice(std::string_view entry, std::span<const int> choices, int& value) {
   if (entry.empty()) {
     return;
@@ -113,6 +156,8 @@ FolioSettings LoadSettings(const std::optional<File>& directory) {
           percent <= ui_font_percent_max && (percent - ui_font_percent_min) % ui_font_percent_step == 0) {
         settings.ui_font_percent = percent;
       }
+    } else if (key == "status_bar") {
+      ReadStatusBar(value, settings.status_bar);
     } else if (key == "text_size") {
       ReadChoice(value, editor_text_sizes, settings.editor.text_size);
     } else if (key == "code_font" && value.size() <= 128) {
@@ -137,6 +182,12 @@ std::string SerializeSettings(const FolioSettings& settings) {
   if (settings.ui_font_percent != 100) content += "ui_font_percent=" + std::to_string(settings.ui_font_percent) + "\n";
   if (!settings.editor.code_font.empty()) content += "code_font=" + settings.editor.code_font + "\n";
   if (settings.editor.use_system_code_font) content += "use_system_code_font=1\n";
+  if (settings.status_bar != StatusBarSettings{}) {
+    const nlohmann::json status_bar{{"left_limit", settings.status_bar.left_limit},
+                                  {"right_limit", settings.status_bar.right_limit},
+                                  {"positions", settings.status_bar.positions}};
+    content += "status_bar=" + status_bar.dump() + "\n";
+  }
   for (const auto& rule : settings.editor.syntax_rules) content += "syntax_rule=" + rule + "\n";
   for (const auto& [id, keys] : settings.shortcuts) {
     content += shortcut_prefix;
@@ -519,6 +570,7 @@ void SettingsStore::RemoveSyntax(std::string_view name) {
 }
 
 void SettingsStore::Set(FolioSettings value) {
+  NormalizeStatusBar(value.status_bar);
   if (value == value_.Get() && !save_failed_.Get()) {
     return;
   }
@@ -577,6 +629,61 @@ View SettingsSyntax() {
 }
 
 [[huxerui::composable]]
+View SettingsStatusBar() {
+  const auto store = UseService<SettingsStore>();
+  const auto& theme = UseTheme();
+  const auto& settings = store->Get().status_bar;
+  const auto count_control = [store, &theme](bool left, int count) -> View {
+    const std::string side = left ? "Left" : "Right";
+    const auto update = [store, left](int limit) {
+      auto next = store->Get();
+      (left ? next.status_bar.left_limit : next.status_bar.right_limit) = limit;
+      store->Set(std::move(next));
+    };
+    return Column {
+      Row {
+        SectionLabel(side + " displayed count", theme).With(Grow()),
+        SettingsLabel(std::to_string(count), theme),
+      }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+      Slider(static_cast<float>(count)).Range(0, 12).Step(1)
+          .OnChanged([update](float value) { update(static_cast<int>(value)); })
+          .With(Semantics{.label = side + " displayed count",
+                          .identifier = left ? "status-bar-left-limit" : "status-bar-right-limit"}),
+    }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
+  };
+  Views overrides;
+  for (const auto& [id, position] : settings.positions) {
+    const auto set_position = [store, id](std::string side) {
+      auto next = store->Get();
+      if (side.empty()) next.status_bar.positions.erase(id);
+      else next.status_bar.positions[id] = std::move(side);
+      store->Set(std::move(next));
+    };
+    overrides.Add(Column {
+      SettingsLabel(id, theme),
+      Flow {
+        Button("Left").OnClick([set_position] { set_position("left"); }).With(Enabled(position != "left")),
+        Button("Right").OnClick([set_position] { set_position("right"); }).With(Enabled(position != "right")),
+        Button("Hidden").OnClick([set_position] { set_position("hidden"); }).With(Enabled(position != "hidden")),
+        Button("Reset").OnClick([set_position] { set_position({}); }),
+      }.With(Spacing(6.0F)),
+    }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)).Key("status-position-" + id));
+  }
+  return Column {
+    count_control(true, settings.left_limit),
+    count_control(false, settings.right_limit),
+    Text("Choose 0 to put all items on that side in its overflow menu.", TextRole::Label)
+        .With(Foreground(theme.colors.on_surface_variant)),
+    Divider(),
+    SectionLabel("Item position overrides", theme),
+    Text("Use an item's status bar menu to move or hide it. Reset restores its default position.", TextRole::Label)
+        .With(Foreground(theme.colors.on_surface_variant)),
+    settings.positions.empty() ? Text("No item position overrides.", TextRole::Label) : View{},
+    Column {std::move(overrides)}.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+  }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+[[huxerui::composable]]
 View SettingsDialog(DialogContext context, std::vector<NavigationPage> extra_pages, std::string initial_page) {
   const auto& theme = UseTheme();
   const auto store = UseService<SettingsStore>();
@@ -585,6 +692,8 @@ View SettingsDialog(DialogContext context, std::vector<NavigationPage> extra_pag
       [](DialogContext) { return SettingsAppearance(); }},
     {"editor-options", l10n::editor, {l10n::text_size, l10n::code_font},
       [](DialogContext) { return SettingsEditor(); }},
+    {"status-bar-options", "Status bar", {"left", "right", "overflow", "plugin", "position", "hidden"},
+      [](DialogContext) { return SettingsStatusBar(); }},
     {"syntax-options", l10n::syntax_rules, {l10n::syntax_import, "SweetLine", "highlight"},
       [](DialogContext) { return SettingsSyntax(); }},
   };

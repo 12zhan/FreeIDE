@@ -99,7 +99,7 @@ class PackagePluginSdkTest(unittest.TestCase):
                                                "platform": "android-23", "stl": "c++_shared"}
                     self.assertEqual(files, expected)
                     self.assertTrue({"freeide_editor.h", "freeide_settings_page.h", "freeide_status_bar.h",
-                                     "freeide_tool_window.h",
+                                     "freeide_tool_window.h", "freeide_tool_focus.h", "freeide_terminal_preferences.h",
                                      "PluginKitHostTool.cmake", "hpk.sources", "THIRD_PARTY_NOTICES-hpk.txt",
                                      "huxerui/pluginkit/detail/remote_view.h"} <= files)
                     self.assertNotIn("pack_fpk.py", files)

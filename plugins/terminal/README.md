@@ -11,6 +11,20 @@ on window shutdown before releasing the owner. Factory construction and content
 composition do not launch a process or create a terminal session. The first
 session starts only when the user chooses **New Terminal**.
 
+**Settings → Terminal** controls the font family, font size (14 by default),
+scrollback limit (10,000 lines by default), and **Follow app theme** (enabled by
+default). An empty font family requests system monospace. Font and color changes
+update existing terminal views without restarting their sessions. Theme following
+uses the bottom panel's `surface_container_low` background, `on_surface` text,
+`primary` cursor, and `primary_container` selection. Turning it off selects a fixed
+dark background (`#1e1e1e`), text (`#d4d4d4`), white cursor, and blue selection
+(`#264f78`). ANSI colors retain the framework theme defaults.
+
+The host provides the public SDK's `TerminalPreferences` through the composition
+environment. A launch snapshots `scrollback_lines` into Lib-Terminal session
+options, for both local shells and application commands; changing that limit
+affects **new sessions only**. Existing session history is preserved.
+
 On Windows the module opens `%COMSPEC%` (falling back to System32's `cmd.exe`)
 with `/Q`. Linux and macOS use an existing absolute `$SHELL` path, falling back
 to `/bin/sh`. A launch snapshots the current window's `ProjectContext`; its local

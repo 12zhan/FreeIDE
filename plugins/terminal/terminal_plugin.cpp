@@ -1,6 +1,7 @@
 #include "terminal_plugin.h"
 #include "freeide_project.h"
 #include "freeide_tool_focus.h"
+#include "freeide_terminal_preferences.h"
 
 #include <huxerui/huxerui.h>
 #include <huxerui/terminal.h>
@@ -95,7 +96,25 @@ TerminalShellOptions ShellOptions(const ProjectContext& project) {
     return shell;
 }
 
-TerminalResult<TerminalSession> OpenCommands(ProjectContext project) {
+TerminalStyle ViewStyle(const TerminalPreferences& preferences, const ThemeSpec& theme) {
+    TerminalStyle style;
+    const auto size = static_cast<float>(preferences.font_size);
+    style.font = preferences.font_family.empty() ? Font::Monospace(size) : Font::Named(preferences.font_family, size);
+    if (preferences.follow_theme) {
+        style.foreground = theme.colors.on_surface;
+        style.background = theme.colors.surface_container_low;
+        style.cursor = theme.colors.primary;
+        style.selection = theme.colors.primary_container;
+    } else {
+        style.foreground = Color::Rgba32(0xd4d4d4ff);
+        style.background = Color::Rgba32(0x1e1e1eff);
+        style.cursor = Color::Rgba32(0xffffffff);
+        style.selection = Color::Rgba32(0x264f78ff);
+    }
+    return style;
+}
+
+TerminalResult<TerminalSession> OpenCommands(ProjectContext project, TerminalSessionOptions options) {
     const auto directory = ProjectDirectory(project);
     const auto path = directory ? directory->generic_string() : std::string("No local project directory");
     return CreateCommandSession({
@@ -120,7 +139,7 @@ TerminalResult<TerminalSession> OpenCommands(ProjectContext project) {
                  co_return (co_await context.output.WriteAsync(text + '\n')).Succeeded() ? 0 : 1;
              }},
         },
-    });
+    }, options);
 }
 
 struct PendingOperation {
@@ -143,15 +162,17 @@ void SetResult(const std::shared_ptr<TerminalToolModel>& model, TabId id,
 
 void EraseTab(const std::shared_ptr<TerminalToolModel>& model, TabId id);
 
-void NewTerminal(std::shared_ptr<TerminalToolModel> model, const TaskScope& tasks, ProjectContext project) {
+void NewTerminal(std::shared_ptr<TerminalToolModel> model, const TaskScope& tasks, ProjectContext project,
+                 TerminalPreferences preferences) {
     if (model->stopping) return;
+    const TerminalSessionOptions session_options{.scrollback_lines = static_cast<std::size_t>(preferences.scrollback_lines)};
     const auto id = model->next_id++;
     auto next = model->tabs.Get();
     next.entries.push_back({.id = id, .title = std::string(DesktopShell() ? "Terminal " : "Application commands ") + std::to_string(id)});
     next.selected = id;
     model->tabs = std::move(next);
     if (!DesktopShell()) {
-        SetResult(model, id, OpenCommands(std::move(project)));
+        SetResult(model, id, OpenCommands(std::move(project), session_options));
         return;
     }
     auto options = ShellOptions(project);
@@ -159,11 +180,11 @@ void NewTerminal(std::shared_ptr<TerminalToolModel> model, const TaskScope& task
     // Use the application scope: panel hiding must not discard a launch result.
     // Shutdown logically cancels new launches, then drains started workers rather
     // than destroying a suspended OpenShellAsync continuation and its result.
-    tasks.Launch([model, id, options = std::move(options)]() -> Task<void> {
+    tasks.Launch([model, id, options = std::move(options), session_options]() -> Task<void> {
         PendingOperation pending{model};
         if (model->stopping) co_return;
         try {
-            auto result = co_await OpenShellAsync(options);
+            auto result = co_await OpenShellAsync(options, session_options);
             SetResult(model, id, std::move(result));
         } catch (const std::exception& error) {
             SetResult(model, id, TerminalResult<TerminalSession>::Failure(
@@ -240,6 +261,8 @@ std::string SessionStatus(const TerminalSnapshot& snapshot) {
 [[huxerui::composable]]
 View TerminalContent(std::shared_ptr<TerminalToolModel> model) {
     const auto project = UseEnvironment<ProjectContext>();
+    const auto preferences = UseEnvironment<TerminalPreferences>();
+    const auto style = ViewStyle(preferences, UseTheme());
     const auto focus = UseEnvironment<ToolFocusContext>();
     const auto terminal_focus = UseViewHandle();
     Lifecycle([focus] {
@@ -267,7 +290,7 @@ View TerminalContent(std::shared_ptr<TerminalToolModel> model) {
     if (active) {
         if (active->session) {
             body = Column{
-                Terminal(*active->session, {}, {.auto_focus = DesktopShell(), .handle = terminal_focus})
+                Terminal(*active->session, style, {.auto_focus = DesktopShell(), .handle = terminal_focus})
                     .On<ViewEvents::FocusChanged>([focus](bool focused) {
                         if (focus.changed) focus.changed(focused);
                     }).With(Grow()).Key(active->id),
@@ -279,7 +302,7 @@ View TerminalContent(std::shared_ptr<TerminalToolModel> model) {
     return Column{
         Row{
             Button(DesktopShell() ? "New Terminal" : "New Application commands")
-                .OnClick([model, tasks, project] { NewTerminal(model, tasks, project); })
+                .OnClick([model, tasks, project, preferences] { NewTerminal(model, tasks, project, preferences); })
                 .With(Semantics{.identifier = "terminal-new"}),
             ScrollView(Row{std::move(tab_views)}.With(Spacing(4.0F))).ScrollAxis(Axis::Horizontal).With(Grow()),
         }.With(Spacing(4.0F), Padding(4.0F), CrossAlign(CrossAxisAlignment::Center)),

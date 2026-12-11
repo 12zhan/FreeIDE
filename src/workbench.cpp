@@ -3513,14 +3513,17 @@ View WorkbenchTools(WorkbenchActions actions, View panes) {
   if (visible && terminal->tool) {
     panel = Column{
         Row{Text(l10n::terminal, TextRole::Label).With(Grow()),
+            Button(l10n::settings).OnClick([actions] { actions.ShowSettings("terminal-options"); })
+                .With(Semantics{.identifier = "terminal-open-settings"}),
             IconButton(app::images::close, l10n::close)
                 .OnClick([terminal] { terminal->visible = false; terminal->focused = false; })
                 .With(Semantics{.identifier = "hide-terminal"})}
             .With(Padding(EdgeInsets::Symmetric(8.0F, 2.0F)), CrossAlign(CrossAxisAlignment::Center)),
         Divider(),
-        ProvideEnvironment(freeide::plugins::ToolFocusContext{[terminal](bool focused) { terminal->focused = focused; }, terminal.get()},
-            ProjectPanelBody(ActiveProject(*actions.workspace),
-                Scope([terminal] { return terminal->content; }))),
+        ProvideEnvironment(actions.folio->settings->Get().terminal,
+            ProvideEnvironment(freeide::plugins::ToolFocusContext{[terminal](bool focused) { terminal->focused = focused; }, terminal.get()},
+                ProjectPanelBody(ActiveProject(*actions.workspace),
+                    Scope([terminal] { return terminal->content; })))),
     }.With(sizes.terminal, sizes.terminal_grow, CrossAlign(CrossAxisAlignment::Stretch),
            Background(colors.surface_container_low)).Key("terminal-panel");
   }

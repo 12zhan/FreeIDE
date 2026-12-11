@@ -107,6 +107,39 @@ void ReadStatusBar(std::string_view text, StatusBarSettings& settings) {
   }
 }
 
+bool IsTerminalFont(std::string_view name) {
+  return name.size() <= 128 && std::ranges::none_of(name, [](unsigned char ch) { return ch < 32 || ch == 127; });
+}
+
+void NormalizeTerminal(TerminalPreferences& settings) {
+  settings.font_size = std::clamp(settings.font_size, 10, 32);
+  settings.scrollback_lines = std::clamp(settings.scrollback_lines, 0, 100000);
+  if (!IsTerminalFont(settings.font_family)) settings.font_family.clear();
+}
+
+void ReadTerminal(std::string_view text, TerminalPreferences& settings) {
+  const auto json = nlohmann::json::parse(text, nullptr, false);
+  if (!json.is_object()) return;
+  const auto read_integer = [&json](const char* key, int& target, int minimum, int maximum) {
+    const auto value = json.find(key);
+    if (value == json.end() || !value->is_number_integer()) return;
+    if (value->is_number_unsigned()) {
+      target = static_cast<int>(std::clamp(value->get<std::uint64_t>(),
+          static_cast<std::uint64_t>(minimum), static_cast<std::uint64_t>(maximum)));
+    } else {
+      target = static_cast<int>(std::clamp(value->get<std::int64_t>(),
+          static_cast<std::int64_t>(minimum), static_cast<std::int64_t>(maximum)));
+    }
+  };
+  read_integer("font_size", settings.font_size, 10, 32);
+  read_integer("scrollback_lines", settings.scrollback_lines, 0, 100000);
+  if (const auto font = json.find("font_family"); font != json.end() && font->is_string() &&
+      IsTerminalFont(font->get_ref<const std::string&>())) settings.font_family = font->get<std::string>();
+  if (const auto follow = json.find("follow_theme"); follow != json.end() && follow->is_boolean()) {
+    settings.follow_theme = follow->get<bool>();
+  }
+}
+
 void ReadChoice(std::string_view entry, std::span<const int> choices, int& value) {
   if (entry.empty()) {
     return;
@@ -156,6 +189,8 @@ FolioSettings LoadSettings(const std::optional<File>& directory) {
           percent <= ui_font_percent_max && (percent - ui_font_percent_min) % ui_font_percent_step == 0) {
         settings.ui_font_percent = percent;
       }
+    } else if (key == "terminal") {
+      ReadTerminal(value, settings.terminal);
     } else if (key == "status_bar") {
       ReadStatusBar(value, settings.status_bar);
     } else if (key == "text_size") {
@@ -187,6 +222,13 @@ std::string SerializeSettings(const FolioSettings& settings) {
                                   {"right_limit", settings.status_bar.right_limit},
                                   {"positions", settings.status_bar.positions}};
     content += "status_bar=" + status_bar.dump() + "\n";
+  }
+  if (settings.terminal != TerminalPreferences::Default()) {
+    const nlohmann::json terminal{{"font_family", settings.terminal.font_family},
+                                  {"font_size", settings.terminal.font_size},
+                                  {"scrollback_lines", settings.terminal.scrollback_lines},
+                                  {"follow_theme", settings.terminal.follow_theme}};
+    content += "terminal=" + terminal.dump() + "\n";
   }
   for (const auto& rule : settings.editor.syntax_rules) content += "syntax_rule=" + rule + "\n";
   for (const auto& [id, keys] : settings.shortcuts) {
@@ -571,6 +613,7 @@ void SettingsStore::RemoveSyntax(std::string_view name) {
 
 void SettingsStore::Set(FolioSettings value) {
   NormalizeStatusBar(value.status_bar);
+  NormalizeTerminal(value.terminal);
   if (value == value_.Get() && !save_failed_.Get()) {
     return;
   }
@@ -626,6 +669,61 @@ View SettingsEditor() {
 [[huxerui::composable]]
 View SettingsSyntax() {
   return SyntaxPage(UseTheme(), UseService<SettingsStore>());
+}
+
+[[huxerui::composable]]
+View SettingsTerminal() {
+  const auto store = UseService<SettingsStore>();
+  const auto& theme = UseTheme();
+  const auto& settings = store->Get().terminal;
+  const auto font = UseState(TextEditingValue::FromText(settings.font_family));
+  Views history;
+  for (const int count : {0, 1000, 10000, 50000, 100000}) {
+    history.Add(Choice(
+        SettingsLabel(std::to_string(count), theme).With(Padding(10.0F)), theme, std::to_string(count),
+        "terminal-history-" + std::to_string(count), settings.scrollback_lines == count, [store, count] {
+          auto next = store->Get();
+          next.terminal.scrollback_lines = count;
+          store->Set(std::move(next));
+        }));
+  }
+  return Column {
+    Text(l10n::terminal_appearance_hint, TextRole::Label).With(Foreground(theme.colors.on_surface_variant)),
+    Switch(l10n::terminal_follow_theme, settings.follow_theme).OnChanged([store](bool follow) {
+      auto next = store->Get();
+      next.terminal.follow_theme = follow;
+      store->Set(std::move(next));
+    }).With(Semantics{.identifier = "terminal-follow-theme"}),
+    Text(l10n::terminal_background_hint, TextRole::Label).With(Foreground(theme.colors.on_surface_variant)),
+    TextField(font).Label(l10n::terminal_font_family).Variant(TextFieldVariant::Outlined)
+        .Placeholder(l10n::terminal_system_font)
+        .OnChanged([store, font](const TextEditingValue& value) {
+          font = value;
+          if (value.composition || !IsTerminalFont(value.text)) return;
+          auto next = store->Get();
+          next.terminal.font_family = value.text;
+          store->Set(std::move(next));
+        }).Key("terminal-font-family"),
+    Text(l10n::terminal_font_hint, TextRole::Label).With(Foreground(theme.colors.on_surface_variant)),
+    Row {
+      SectionLabel(l10n::terminal_font_size, theme).With(Grow()),
+      SettingsLabel(std::to_string(settings.font_size) + " px", theme),
+    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+    Slider(static_cast<float>(settings.font_size)).Range(10, 32).Step(1).OnChanged([store](float size) {
+      auto next = store->Get();
+      next.terminal.font_size = static_cast<int>(size);
+      store->Set(std::move(next));
+    }).With(Semantics{.label = l10n::terminal_font_size, .identifier = "terminal-font-size"}),
+    SectionLabel(l10n::terminal_history, theme),
+    Flow {std::move(history)}.With(Spacing(6.0F)),
+    Text(l10n::terminal_history_hint, TextRole::Label).With(Foreground(theme.colors.on_surface_variant)),
+    Button(l10n::restore_defaults).OnClick([store, font] {
+      auto next = store->Get();
+      next.terminal = TerminalPreferences::Default();
+      store->Set(std::move(next));
+      font = TextEditingValue{};
+    }).Key("terminal-reset"),
+  }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
 [[huxerui::composable]]
@@ -692,6 +790,9 @@ View SettingsDialog(DialogContext context, std::vector<NavigationPage> extra_pag
       [](DialogContext) { return SettingsAppearance(); }},
     {"editor-options", l10n::editor, {l10n::text_size, l10n::code_font},
       [](DialogContext) { return SettingsEditor(); }},
+    {"terminal-options", l10n::terminal,
+      {l10n::terminal_font_family, l10n::terminal_font_size, l10n::terminal_history, l10n::terminal_follow_theme},
+      [](DialogContext) { return SettingsTerminal(); }},
     {"status-bar-options", "Status bar", {"left", "right", "overflow", "plugin", "position", "hidden"},
       [](DialogContext) { return SettingsStatusBar(); }},
     {"syntax-options", l10n::syntax_rules, {l10n::syntax_import, "SweetLine", "highlight"},

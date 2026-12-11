@@ -4,8 +4,10 @@
 #include "../plugins/terminal/terminal_plugin.h"
 #include "../plugin-sdk/freeide_project.h"
 #include "../plugin-sdk/freeide_tool_focus.h"
+#include "../plugin-sdk/freeide_terminal_preferences.h"
 #include "folio_test_resources.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -79,6 +81,8 @@ struct Fixture {
   TaskScope tasks;
   State<bool> visible{true};
   State<ProjectContext> project{ProjectContext{}};
+  State<TerminalPreferences> preferences{TerminalPreferences::Default()};
+  State<ThemeSpec> theme{ThemeSpec::Default()};
   ProjectContext next_project;
   std::function<void()> close;
   bool terminal_focused = false;
@@ -92,7 +96,7 @@ View Root() {
   return Scope([]() -> View {
     const auto state = UseService<Fixture>();
     const auto project = state->project.Get();
-    return Column{
+    return Theme(ThemeDefinition(state->theme.Get()), Column{
         Row{
             Button(state->visible.Get() ? "Hide terminal" : "Show terminal")
                 .OnClick([state] { state->visible = !state->visible.Get(); }).Key("toggle-tool"),
@@ -106,11 +110,11 @@ View Root() {
             }).Key("replace-tool"),
         },
         state->visible.Get()
-            ? ProvideEnvironment(project, ProvideEnvironment(ToolFocusContext{
+            ? ProvideEnvironment(state->preferences.Get(), ProvideEnvironment(project, ProvideEnvironment(ToolFocusContext{
                   .changed = [state](bool focused) { state->terminal_focused = focused; }, .identity = state.get()},
-                  Scope([state] { return state->tool->Content(); }).With(Grow())))
+                  Scope([state] { return state->tool->Content(); }).With(Grow()))))
             : View(Text("Tool hidden").With(Grow())),
-    }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+    }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)));
   });
 }
 
@@ -187,6 +191,25 @@ void AwaitCloseAsync(UiTest& ui, const std::shared_ptr<Fixture>& state) {
       "Awaited CloseAsync removes every owned session");
 }
 
+// Lib-Terminal batches its cell text after the full viewport background rectangle.
+// Isolate that real draw output so host buttons cannot satisfy color/font checks.
+std::string TerminalPaint(UiTest& ui) {
+  const auto snapshot = ui.CaptureSnapshot().ToString();
+  const auto text = snapshot.find("text-runs {");
+  Check(text != std::string::npos, "Terminal records actual cell text draw operations");
+  const auto background = snapshot.rfind("rect {", text);
+  Check(background != std::string::npos, "Terminal paints its viewport background before cell text");
+  auto paint = snapshot.substr(background);
+  std::erase_if(paint, [](char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; });
+  return paint;
+}
+
+std::string ShellPid(UiTest& ui) {
+  for (const auto& node : ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::Text)).All())
+    if (node.label.starts_with("PID:")) return node.label.substr(4);
+  return {};
+}
+
 void BuiltinFlow(const std::shared_ptr<PlatformResources>& resources) {
   ShellEnvironment shell;
   Directories directories;
@@ -223,6 +246,58 @@ void BuiltinFlow(const std::shared_ptr<PlatformResources>& resources) {
         "Real /bin/sh produces output in the bound project directory");
     Check(ui.CaptureSnapshot().ToString().find("BUILTIN_READY") != std::string::npos,
         "Captured render/semantic output includes the real shell result");
+
+    Wait(ui, [&] { return !ShellPid(ui).empty(); }, "Capture the original real shell PID");
+    const auto pid = ShellPid(ui);
+    const auto initial_paint = TerminalPaint(ui);
+    const auto initial_row_height = ui.FindSemantics(UiSemanticSelector::Label("BUILTIN_READY")).One().bounds.height;
+    Check(initial_paint.find("family_kind=1family=\"\"size=14.000000") != std::string::npos,
+        "Default preferences request explicit 14-unit system monospace in terminal cell paint");
+
+    // Inspect the actual terminal Canvas paint, not a copy of preference values.
+    auto theme = state->theme.Get();
+    theme.colors.surface_container_low = {0.125F, 0.25F, 0.375F, 1.0F};
+    theme.colors.on_surface = {0.75F, 0.625F, 0.5F, 1.0F};
+    theme.colors.primary = {0.875F, 0.25F, 0.5F, 1.0F};
+    state->theme = theme;
+    ui.Pump();
+    auto paint = TerminalPaint(ui);
+    Check(paint != initial_paint && paint.find("color{red=0.125000green=0.250000blue=0.375000alpha=1.000000}") != std::string::npos,
+        "Theme change repaints the existing terminal with the bottom panel surface_container_low");
+    Check(paint.find("foreground{red=0.750000green=0.625000blue=0.500000alpha=1.000000}") != std::string::npos,
+        "Existing terminal cells repaint with the new on_surface foreground");
+    Check(ShellPid(ui) == pid && Tabs(ui) == 1, "Theme changes retain the original terminal output and tab");
+    Command(ui, "printf '\\nTHEME:%s:%s\\n' \"$$\" \"$BUILTIN_VALUE\"");
+    Wait(ui, [&] { return Row(ui, "THEME:" + pid + ":retained"); },
+        "A real theme change preserves the same PTY process and shell variable");
+
+    auto preferences = state->preferences.Get();
+    preferences.font_size = 18;
+    preferences.font_family = "DejaVu Sans Mono";
+    preferences.follow_theme = false;
+    state->preferences = preferences;
+    ui.Pump();
+    paint = TerminalPaint(ui);
+    Check(paint.find("family=\"DejaVuSansMono\"size=18.000000") != std::string::npos,
+        "Live font family and size reach the terminal text draw operations");
+    Check(ui.FindSemantics(UiSemanticSelector::Label("BUILTIN_READY")).One().bounds.height > initial_row_height,
+        "Changing font size changes actual terminal row metrics");
+    Check(paint.find("color{red=0.117647green=0.117647blue=0.117647alpha=1.000000}") != std::string::npos &&
+        paint.find("foreground{red=0.831373green=0.831373blue=0.831373alpha=1.000000}") != std::string::npos,
+        "Disabling theme following paints the documented fixed dark background and text");
+    theme.colors.surface_container_low = {0.5F, 0.375F, 0.25F, 1.0F};
+    theme.colors.on_surface = {0.25F, 0.5F, 0.75F, 1.0F};
+    state->theme = theme;
+    ui.Pump();
+    paint = TerminalPaint(ui);
+    Check(paint.find("color{red=0.117647green=0.117647blue=0.117647alpha=1.000000}") != std::string::npos &&
+        paint.find("foreground{red=0.831373green=0.831373blue=0.831373alpha=1.000000}") != std::string::npos,
+        "Fixed dark terminal colors survive another application theme change");
+    Command(ui, "printf '\\nFONT:%s:%s\\n' \"$$\" \"$BUILTIN_VALUE\"");
+    Wait(ui, [&] { return Row(ui, "FONT:" + pid + ":retained"); },
+        "Changing font family, size and color mode preserves the PTY and its shell state");
+    state->preferences = TerminalPreferences::Default();
+    ui.Pump();
 
     // Rebinding the project affects only subsequent launches.
     state->next_project = Project(directories.second);

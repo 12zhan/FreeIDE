@@ -148,6 +148,42 @@ void StatusBarSettingsFlow(const std::shared_ptr<PlatformResources>& resources) 
         "Reset removes the override without adding registered defaults");
 }
 
+void TerminalSettingsFlow(const std::shared_ptr<PlatformResources>& resources) {
+  std::shared_ptr<SettingsStore> store;
+  const Application app(SettingsFixture, {.show_debug_overlay = false,
+      .application_hooks = {[&](ApplicationContext& context) {
+        store = std::make_shared<SettingsStore>(std::nullopt);
+        context.Provide(store);
+      }}});
+  UiTest ui(app, {.viewport = {1000, 900}, .resource_provider = resources});
+  ui.Find(UiSelector::Text("Open settings")).Tap();
+  ui.Pump(300ms);
+  const auto tab = ui.FindSemantics(UiSemanticSelector::AllOf(
+      UiSemanticSelector::Role(SemanticRole::Tab), UiSemanticSelector::Label("Terminal"))).One();
+  ui.TapAt(Center(tab.bounds));
+  Check(ui.Find(UiSelector::Key("terminal-options")).Exists(), "Settings navigation opens the terminal page");
+  Check(store->Get().terminal.follow_theme, "Terminal backgrounds follow the application palette by default");
+  ui.FindSemantics(UiSemanticSelector::Identifier("terminal-follow-theme"))
+      .PerformSemanticAction({SemanticActionKind::Activate, {}});
+  Check(!store->Get().terminal.follow_theme, "The terminal theme switch updates the shared setting immediately");
+  ui.Find(UiSelector::Key("terminal-font-family")).Tap();
+  ui.Find(UiSelector::Key("terminal-font-family")).ReplaceText("Cascadia Mono");
+  Check(store->Get().terminal.font_family == "Cascadia Mono", "Terminal font changes apply immediately");
+  ui.FindSemantics(UiSemanticSelector::Identifier("terminal-font-size"))
+      .PerformSemanticAction({SemanticActionKind::SetValue, 32.0});
+  Check(store->Get().terminal.font_size == 32, "Terminal font size includes the maximum size");
+  ui.Find(UiSelector::Key("terminal-history-0")).Tap();
+  Check(store->Get().terminal.scrollback_lines == 0, "Zero disables terminal scrollback");
+  ui.Find(UiSelector::Key("terminal-history-100000")).Tap();
+  Check(store->Get().terminal.scrollback_lines == 100000, "Terminal history includes its maximum limit");
+  ui.Find(UiSelector::Key("terminal-reset")).Tap();
+  Check(store->Get().terminal == TerminalPreferences::Default(), "Reset restores all terminal defaults");
+  ui.Find(UiSelector::Key("terminal-font-family")).Tap();
+  ui.Find(UiSelector::Key("terminal-font-family")).ReplaceText("Mono");
+  ui.Find(UiSelector::Key("terminal-font-family")).ReplaceText("");
+  Check(store->Get().terminal.font_family.empty(), "An empty terminal font selects system monospace");
+}
+
 void SettingsFlow(Size viewport, std::optional<File> directory, bool compact,
                   const std::shared_ptr<PlatformResources>& resources) {
   const Application app(SettingsFixture, {
@@ -253,6 +289,65 @@ void StatusBarSettingsPersistence(const File& directory) {
         const auto damaged = SettingsStore(directory).Get();
         Check(damaged.theme == "ember" && damaged.editor.text_size == 19 && damaged.status_bar == StatusBarSettings{},
               "Invalid status bar JSON falls back to defaults without losing surrounding preferences");
+      }},
+  });
+  UiTest ui(app);
+}
+
+void TerminalSettingsPersistence(const File& directory) {
+  const Application app([]() -> View { return Text(""); }, {
+      .application_hooks = {[&](ApplicationContext&) {
+        SettingsStore store(directory);
+        auto settings = store.Get();
+        settings.theme = "ember";
+        settings.editor.text_size = 19;
+        settings.terminal = {.font_family = "Cascadia Mono", .font_size = 22, .scrollback_lines = 50000,
+                             .follow_theme = false};
+        store.Set(settings);
+        Check(!store.SaveFailed() && SettingsStore(directory).Get() == settings,
+              "Terminal preferences round-trip with editor and theme preferences");
+        settings.terminal.font_size = 99;
+        settings.terminal.scrollback_lines = -9;
+        settings.terminal.font_family = "bad\nfont";
+        store.Set(settings);
+        Check(store.Get().terminal.font_size == 32 && store.Get().terminal.scrollback_lines == 0 &&
+                  store.Get().terminal.font_family.empty() && SettingsStore(directory).Get() == store.Get(),
+              "Set normalizes terminal limits and rejects control characters before saving");
+        settings.terminal.font_family = std::string(129, 'x');
+        settings.terminal.font_size = 0;
+        settings.terminal.scrollback_lines = 100001;
+        store.Set(settings);
+        Check(store.Get().terminal.font_family.empty() && store.Get().terminal.font_size == 10 &&
+                  store.Get().terminal.scrollback_lines == 100000,
+              "Terminal normalization enforces both bounds and the font length limit");
+        const auto load = [&](std::string json) {
+          Check(directory.Child("settings.cfg").WriteString("theme=lilac\nterminal=" + json + "\ntext_size=14\n"),
+                "Write terminal test preferences");
+          const auto loaded = SettingsStore(directory).Get();
+          Check(loaded.theme == "lilac" && loaded.editor.text_size == 14,
+                "Malformed terminal preferences preserve neighboring settings");
+          return loaded.terminal;
+        };
+        Check(load(R"({"font_size":-99,"scrollback_lines":18446744073709551615,"follow_theme":false})") ==
+                  TerminalPreferences{.font_size = 10, .scrollback_lines = 100000, .follow_theme = false},
+              "Load clamps extreme signed and unsigned terminal limits");
+        Check(load(R"({"font_family":"bad\u007ffont","font_size":"22","scrollback_lines":true,"follow_theme":0})") ==
+                  TerminalPreferences::Default(), "Invalid terminal fields retain defaults with strict integer and bool types");
+        Check(load(R"({"font_family":[],"font_size":24,"scrollback_lines":1.5,"follow_theme":"false"})") ==
+                  TerminalPreferences{.font_size = 24}, "Invalid fields do not discard an independently valid field");
+        Check(load("{broken") == TerminalPreferences::Default() && load("[]") == TerminalPreferences::Default(),
+              "Broken JSON and non-object terminal settings retain defaults");
+        Check(load("{\"font_family\":\"" + std::string(129, 'x') + "\"}") == TerminalPreferences::Default(),
+              "Load rejects terminal font names exceeding 128 bytes");
+        SettingsStore reset(directory);
+        auto defaults = reset.Get();
+        defaults.terminal.font_size = 20;
+        reset.Set(defaults);
+        defaults.terminal = TerminalPreferences::Default();
+        reset.Set(defaults);
+        const auto saved = directory.Child("settings.cfg").ReadString();
+        Check(saved.Succeeded() && saved.Value() == "theme=lilac\ntext_size=14\n",
+              "Default terminal preferences are omitted to preserve legacy serialization");
       }},
   });
   UiTest ui(app);
@@ -710,6 +805,7 @@ int main(int argc, char** argv) {
     CheckLoaded(legacy, {.theme = "lilac", .editor = {.text_size = 14}});
     UiFontScaleFlow(directory.Child("ui-font"), resources);
     StatusBarSettingsFlow(resources);
+    TerminalSettingsFlow(resources);
     SettingsFlow({1060.0F, 500.0F}, std::nullopt, false, resources);
     SettingsFlow({360.0F, 600.0F}, directory, true, resources);
     CheckLoaded(directory, {.theme = "ember", .editor = {.text_size = 19}});
@@ -723,6 +819,7 @@ int main(int argc, char** argv) {
     SettingsSurviveQuit(directory);
     CodeSettingsPersistence(directory.Child("code-settings"));
     StatusBarSettingsPersistence(directory.Child("status-bar-settings"));
+    TerminalSettingsPersistence(directory.Child("terminal-settings"));
 #endif
     Check(directory.Child("settings.cfg").WriteString("theme=unknown\ntext_size=19\nreading_width=0\n"),
           "Write invalid preferences");

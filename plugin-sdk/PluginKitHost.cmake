@@ -133,6 +133,7 @@ add_custom_target(FreeIDE-plugin-sdk
         "${CMAKE_CURRENT_LIST_DIR}/freeide_side_panel.h"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_tool_window.h"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_tool_focus.h"
+        "${CMAKE_CURRENT_LIST_DIR}/freeide_terminal_preferences.h"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_project.h"
         "${sdk_directory}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${pluginkit_license}"

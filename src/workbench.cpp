@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <cstdio>
+#include <exception>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -28,15 +30,20 @@
 #include "file_open.h"
 #include "file_plugins.h"
 #include "editor_plugins.h"
+#include "project_panel_layout.h"
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+#include "../plugins/terminal/terminal_plugin.h"
+#include <freeide_tool_focus.h>
+#endif
 #ifdef FREEIDE_HAS_PLUGINKIT
 #include <array>
 #include <random>
-#include "project_panel_layout.h"
 #include "plugin_install_ui.h"
 #include "web_url.h"
 #include <freeide_file_handler.h>
 #endif
 #include "labels.h"
+#include "notification_bubble.h"
 #include "settings.h"
 #include "workspace_store.h"
 
@@ -253,6 +260,8 @@ struct PaneSizes {
   Grow sidebar_grow{0.0F};
   Frame right_panel{.width = default_sidebar_width, .min_width = 180.0F, .max_width = 280.0F};
   Grow right_panel_grow{0.0F};
+  Frame bottom_panel{.height = default_bottom_panel_height, .min_height = min_bottom_panel_height,
+                     .max_height = max_bottom_panel_height};
   Frame documents{.min_width = 160.0F};
   Grow documents_grow{1.0F};
   bool operator==(const PaneSizes&) const = default;
@@ -273,6 +282,45 @@ const DockTree* PanelGroup(const DockTree& tree, std::string_view id) {
   return nullptr;
 }
 
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+constexpr std::string_view builtin_terminal_panel_id = "freeide.builtin-terminal";
+
+// A window owns its built-in tool independently of the panel's mounted view.
+struct TerminalWindowService {
+  std::shared_ptr<freeide::plugins::ToolWindow> tool;
+  View content;
+  State<bool> visible{false};
+  bool close_requested = false;
+  bool focused = false;
+  bool closing = false;
+
+  void Show() {
+    if (close_requested || closing) return;
+    if (!tool) {
+      auto created = freeide::plugins::CreateTerminalTool();
+      auto view = created->Content();
+      tool = std::move(created);
+      content = std::move(view);
+    }
+    if (!visible.Get()) visible = true;
+  }
+
+  Task<void> CloseAsync() {
+    if (std::exchange(closing, true)) co_return;
+    visible = false;
+    std::exception_ptr failure;
+    try {
+      if (tool) co_await tool->CloseAsync();
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    content = {};
+    tool.reset();
+    if (failure) std::rethrow_exception(failure);
+  }
+};
+#endif
+
 struct Workspace {
   std::string id = UniqueName("window-");
   std::optional<WindowHandle> window;
@@ -288,6 +336,7 @@ struct Workspace {
   State<PaneSizes> pane_sizes{PaneSizes{}};
   State<std::string> left_panel{std::string{}};
   State<std::string> right_panel{std::string{}};
+  State<std::string> bottom_panel{std::string{}};
   State<bool> prefer_right_panel{false};
   State<bool> picking{false};
   State<bool> showing_open_issues{false};
@@ -397,6 +446,8 @@ struct FolioState {
         .files_open = workspace.files_open.Get(), .recents_open = workspace.recents_open.Get(),
         .left_panel = workspace.left_panel.Get(), .right_panel = workspace.right_panel.Get(),
         .right_panel_width = workspace.pane_sizes->right_panel.width.value_or(default_sidebar_width),
+        .bottom_panel = workspace.bottom_panel.Get(),
+        .bottom_panel_height = workspace.pane_sizes->bottom_panel.height.value_or(default_bottom_panel_height),
     };
     for (const auto& folder : workspace.folders.Get()) {
       if (const auto& unresolved = folder->unresolved.Get()) {
@@ -582,6 +633,9 @@ public:
   ViewHandle palette_focus;
   State<bool> sidebar_open;
   bool modal_sidebar;
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+  std::shared_ptr<TerminalWindowService> terminal;
+#endif
 
   bool Available() const {
     return !workspace->picking.Get() && !workspace->closing.Get() &&
@@ -1736,7 +1790,9 @@ View PluginsPage(DialogContext context, WorkbenchActions actions) {
   const bool busy = work != Work::Idle;
   Views notices;
   const auto& installation = actions.folio->plugin_install_status.Get();
-  if (!installation.filename.empty()) notices.Add(PluginInstallCard(installation).Key(installation.filename));
+  if (!installation.filename.empty() && installation.phase != PluginInstallPhase::Installed) {
+    notices.Add(PluginInstallCard(installation).Key(installation.filename));
+  }
   if (busy && work != Work::Installing) {
     notices.Add(Text(work == Work::Inspecting ? l10n::plugins_inspecting : l10n::working));
     notices.Add(ProgressBar());
@@ -1883,24 +1939,53 @@ void PluginInstallLog(const State<PluginInstallStatus>& status, PluginInstallPha
   });
 }
 
+void ShowPluginInstallLog(DialogHandle dialog, const PluginInstallStatus& installation) {
+  std::string log = installation.filename;
+  for (const auto& line : installation.log) {
+    log += '\n';
+    log += line;
+  }
+  dialog.Show(DialogFactory{[log = std::move(log)](DialogContext context) {
+    return ChoiceDialog(context, l10n::plugins_install_log, log, {{l10n::close, [] {}}});
+  }}, {.dismiss_on_outside_press = false});
+}
+
 Task<void> InstallPluginSource(std::shared_ptr<FilePlugins> plugins,
                                std::shared_ptr<const PluginSourceSnapshot> source,
                                huxerui::pluginkit::PackageApproval approval,
                                std::optional<std::string> installed_digest,
-                               State<PluginInstallStatus> status, std::shared_ptr<Resources> resources) {
+                               State<PluginInstallStatus> status, std::shared_ptr<Resources> resources,
+                               std::shared_ptr<NotificationCenter> notifications, DialogHandle dialog) {
   const auto text = [&](StringVariant label) { return resources->GetString(label); };
   using Phase = PluginInstallPhase;
   plugins->startup_error.clear();
+  auto title = l10n::plugins_installed;
+  auto tone = NotificationTone::Success;
+  std::string error_message;
   try {
     PluginInstallLog(status, Phase::Installing, text(l10n::plugins_installing));
     const auto result = co_await plugins->Install(source->bundle, std::move(approval), std::move(installed_digest));
     const bool restart = result == huxerui::pluginkit::UpgradeStatus::RestartRequired;
-    PluginInstallLog(status, restart ? Phase::RestartRequired : Phase::Installed,
-                     text(restart ? l10n::plugins_restart_required : l10n::plugins_installed));
+    if (restart) {
+      title = l10n::plugins_restart_required;
+      tone = NotificationTone::Warning;
+    }
+    PluginInstallLog(status, restart ? Phase::RestartRequired : Phase::Installed, text(title));
   } catch (const std::exception& error) {
-    PluginInstallLog(status, Phase::Failed, text(l10n::plugins_install_failed) + "\n" + error.what());
+    title = l10n::plugins_install_failed;
+    tone = NotificationTone::Error;
+    error_message = error.what();
+    PluginInstallLog(status, Phase::Failed, text(title) + "\n" + error_message);
   }
   plugins->package_work = FilePlugins::PackageWork::Idle;
+  const auto installation = status.Get();
+  auto message = installation.filename;
+  if (!error_message.empty()) message += "\n" + error_message;
+  notifications->Show(NotificationMessage{
+      .title = text(title), .text = std::move(message), .tone = tone,
+      .details = [dialog, installation] { ShowPluginInstallLog(dialog, installation); },
+      .duration = tone == NotificationTone::Error ? 0.0 : tone == NotificationTone::Warning ? 12.0 : 6.0,
+  });
 }
 
 } // namespace
@@ -1935,6 +2020,7 @@ void WorkbenchActions::PickPlugin() const {
 Task<void> WorkbenchActions::ConfirmPluginSource(std::shared_ptr<const PluginSourceSnapshot> source,
                                                 std::string filename) const {
   const auto self = *this;
+  const auto notifications = UseService<NotificationCenter>();
   const auto plugins = folio->file_plugins;
   using Work = FilePlugins::PackageWork;
   auto inspection = co_await InspectFilePlugin(
@@ -1955,14 +2041,13 @@ Task<void> WorkbenchActions::ConfirmPluginSource(std::shared_ptr<const PluginSou
     preview.installed_version = installed->package.version;
     installed_digest = installed->package.digest;
   }
-  const auto install = [self, plugins, source, approval = *inspection.approval, installed_digest,
+  const auto install = [self, plugins, notifications, source, approval = *inspection.approval, installed_digest,
                         filename = preview.filename] {
     if (plugins->package_work.Get() != Work::Idle) return;
     plugins->package_work = Work::Installing;
     self.folio->plugin_install_status = PluginInstallStatus{.filename = filename, .phase = PluginInstallPhase::Installing};
-    self.ShowPlugins();
     self.application_tasks.Launch(InstallPluginSource(plugins, source, approval, installed_digest,
-        self.folio->plugin_install_status, self.resources));
+        self.folio->plugin_install_status, self.resources, notifications, self.dialog));
   };
   // Each callback retains the snapshot until the confirmation's UI callbacks are released.
   self.dialog.Show(PluginInstallConfirmation, std::move(preview),
@@ -2518,9 +2603,26 @@ void WorkbenchActions::FinishClose() const {
     workspace->PruneFolders();
     folio->Persist(*workspace);
   } else {
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+    if (std::exchange(terminal->close_requested, true)) return;
+    application_tasks.Launch([self = *this]() -> Task<void> {
+      try {
+        co_await self.terminal->CloseAsync();
+      } catch (const std::exception& failure) {
+        self.Status({}, failure.what());
+        std::fprintf(stderr, "FreeIDE terminal shutdown: %s\n", failure.what());
+      } catch (...) {
+        std::fprintf(stderr, "FreeIDE terminal shutdown failed\n");
+      }
+      self.folio->Forget(*self.workspace);
+      self.workspace->allow_close = true;
+      self.window.Close();
+    });
+#else
     folio->Forget(*workspace);
     workspace->allow_close = true;
     window.Close();
+#endif
   }
 }
 
@@ -3350,14 +3452,6 @@ View Sidebar(WorkbenchActions actions, bool desktop) {
   const auto& theme = UseTheme();
   const auto& colors = theme.colors;
   const float row_height = desktop ? 32.0F * std::max(1.0F, UiFontScale(theme)) : 44.0F;
-  auto settings = ClickableRow(Row {
-    Text(l10n::settings, TextRole::Label).With(Grow()),
-    Glyph(app::images::chevron_right, colors.on_surface_variant, 13.0F),
-  }.With(Frame{.min_height = row_height}, Padding(EdgeInsets::Symmetric(9.0F, 3.0F)),
-         CrossAlign(CrossAxisAlignment::Center)),
-      theme, {.role = SemanticRole::Button, .label = l10n::settings, .identifier = "open-settings"},
-      [actions] { actions.Execute(FolioCommand::Settings); })
-      .With(Enabled(actions.CanExecute(FolioCommand::Settings)));
   return Column {
     Row {
       Text(l10n::files, TextRole::Label).With(Grow()),
@@ -3369,14 +3463,10 @@ View Sidebar(WorkbenchActions actions, bool desktop) {
     }.With(Padding(EdgeInsets::Symmetric(8.0F, 2.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
     Divider(),
     FilesSidebar(actions, desktop, row_height),
-    Divider(),
-    Column {settings}.With(Padding(EdgeInsets::Symmetric(8.0F, 6.0F)), CrossAlign(CrossAxisAlignment::Stretch)),
   }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface_container_low));
 }
 
-#ifdef FREEIDE_HAS_PLUGINKIT
-using freeide::plugins::SidePanelSide;
-
+#if defined(FREEIDE_HAS_PLUGINKIT) || defined(FREEIDE_HAS_BUILTIN_TERMINAL)
 freeide::plugins::ProjectContext ActiveProject(const Workspace& workspace) {
   const auto active = workspace.active_project.Get();
   Entry root;
@@ -3397,6 +3487,49 @@ freeide::plugins::ProjectContext ActiveProject(const Workspace& workspace) {
   return {std::move(id), root->name, reference, local};
 }
 
+#endif
+
+[[huxerui::composable]]
+View WorkbenchRailButton(const ImageResource& icon, StringVariant label, std::string id,
+                         bool selected, std::function<void()> activate) {
+  const auto& theme = UseTheme();
+  return IconButton(icon, label).OnClick(std::move(activate))
+      .With(Frame{.width = 36.0F, .height = 36.0F}, CornerRadius(theme.shapes.small), Tooltip(label),
+            Background(selected ? theme.colors.primary_container : Color::Transparent()),
+            Semantics{.identifier = std::move(id), .selected = selected, .expanded = selected});
+}
+
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+[[huxerui::composable]]
+View BuiltinTerminalPanel(WorkbenchActions actions) {
+  const auto terminal = actions.terminal;
+  const auto workspace = actions.workspace;
+  const auto& colors = UseTheme().colors;
+  return Column{
+      Row{Text(l10n::terminal, TextRole::Label).With(Grow()),
+          Button(l10n::settings).OnClick([actions] { actions.ShowSettings("terminal-options"); })
+              .With(Semantics{.identifier = "terminal-open-settings"}),
+          IconButton(app::images::close, l10n::close).OnClick([actions, terminal, workspace] {
+            workspace->bottom_panel = std::string{};
+            terminal->visible = false;
+            terminal->focused = false;
+            actions.folio->Persist(*workspace);
+          }).With(Semantics{.identifier = "hide-terminal"})}
+          .With(Padding(EdgeInsets::Symmetric(8.0F, 2.0F)), CrossAlign(CrossAxisAlignment::Center)),
+      Divider(),
+      ProvideEnvironment(actions.folio->settings->Get().terminal,
+          ProvideEnvironment(freeide::plugins::ToolFocusContext{[terminal, workspace](bool focused) {
+            terminal->focused = focused && terminal->visible.Get() &&
+                workspace->bottom_panel.Get() == builtin_terminal_panel_id;
+          }, terminal.get()}, ProjectPanelBody(ActiveProject(*workspace),
+              Scope([terminal] { return terminal->content; })))),
+  }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface_container_low))
+      .Key("terminal-panel");
+}
+#endif
+
+#ifdef FREEIDE_HAS_PLUGINKIT
+using freeide::plugins::SidePanelSide;
 
 struct MountedSidePanel {
   std::shared_ptr<SidePanelHandle> handle;
@@ -3442,19 +3575,13 @@ const ImageResource& SidePanelIcon(std::string_view icon) {
 [[huxerui::composable]]
 View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, SidePanelSide side,
                    std::string active, bool files_visible) {
-  if (panels.empty()) return {};
   const auto& theme = UseTheme();
   const bool left = side == SidePanelSide::Left;
-  const auto button = [&theme](const ImageResource& icon, StringVariant label, const std::string& id,
-                               bool selected, std::function<void()> activate) -> View {
-    return IconButton(icon, label).OnClick(std::move(activate))
-        .With(Frame{.width = 36.0F, .height = 36.0F}, CornerRadius(theme.shapes.small), Tooltip(label),
-              Background(selected ? theme.colors.primary_container : Color::Transparent()),
-              Semantics{.identifier = id, .selected = selected, .expanded = selected});
-  };
+  const bool bottom = side == SidePanelSide::Bottom;
+  if (panels.empty() && !left) return {};
   Views buttons;
   if (left) {
-    buttons.Add(button(app::images::folder, l10n::files, "side-panel-files",
+    buttons.Add(WorkbenchRailButton(app::images::folder, l10n::files, "side-panel-files",
         files_visible, [actions] {
           actions.workspace->left_panel = std::string{};
           actions.workspace->prefer_right_panel = false;
@@ -3464,10 +3591,12 @@ View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, 
   }
   for (const auto& panel : panels) {
     const bool selected = panel.id == active;
-    buttons.Add(button(SidePanelIcon(panel.icon), panel.title, "side-panel-" + panel.id, selected,
+    buttons.Add(WorkbenchRailButton(SidePanelIcon(panel.icon), panel.title, "side-panel-" + panel.id, selected,
         [actions, side, id = panel.id, selected] {
           const auto workspace = actions.workspace;
-          if (side == SidePanelSide::Left) {
+          if (side == SidePanelSide::Bottom) {
+            workspace->bottom_panel = selected ? std::string{} : id;
+          } else if (side == SidePanelSide::Left) {
             workspace->left_panel = selected ? std::string{} : id;
             actions.sidebar_open = !selected;
             workspace->prefer_right_panel = false;
@@ -3479,8 +3608,9 @@ View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, 
         }).Key(panel.id));
   }
   return ScrollView(Column{std::move(buttons)}.With(Padding(2.0F), Spacing(4.0F)))
-      .With(Frame{.width = 40.0F}, Background(theme.colors.surface_container), ScrollBar(),
-            Semantics{.identifier = left ? "side-panel-rail-left" : "side-panel-rail-right"});
+      .With(Frame{.width = 40.0F, .max_height = bottom ? std::optional(156.0F) : std::nullopt},
+            Background(theme.colors.surface_container), ScrollBar(),
+            Semantics{.identifier = bottom ? "side-panel-rail-bottom" : left ? "side-panel-rail-left" : "side-panel-rail-right"});
 }
 #endif
 
@@ -3488,20 +3618,26 @@ View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, 
 View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewport) {
   const auto workspace = actions.workspace;
   const auto sizes = workspace->pane_sizes.Get();
-  bool left_visible = actions.sidebar_open.Get();
+  bool left_visible = !actions.modal_sidebar && actions.sidebar_open.Get();
+  View bottom_content;
+  View bottom_rail;
   View left_content;
   View right_content;
   View left_rail;
   View right_rail;
 #ifdef FREEIDE_HAS_PLUGINKIT
-  if (auto plugins = actions.folio->file_plugins; plugins && viewport != ViewportClass::Compact && plugins->ready.Get() &&
+  if (auto plugins = actions.folio->file_plugins; plugins && plugins->ready.Get() &&
       plugins->package_work.Get() != FilePlugins::PackageWork::Changing &&
       plugins->package_work.Get() != FilePlugins::PackageWork::Installing) {
     const bool expanded = viewport == ViewportClass::Expanded;
     std::vector<SidePanelInfo> left;
     std::vector<SidePanelInfo> right;
+    std::vector<SidePanelInfo> bottom;
     for (const auto& panel : plugins->SidePanels()) {
-      (panel.side == SidePanelSide::Left ? left : right).push_back(panel);
+      if (panel.side == SidePanelSide::Bottom) bottom.push_back(panel);
+      else if (viewport != ViewportClass::Compact) {
+        (panel.side == SidePanelSide::Left ? left : right).push_back(panel);
+      }
     }
     const auto make_panel = [actions, plugins](const std::vector<SidePanelInfo>& panels,
                             State<std::string> selected, bool visible, View& content) -> std::string {
@@ -3520,7 +3656,11 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
     auto active_left = make_panel(left, workspace->left_panel, left_visible, left_content);
     auto active_right = make_panel(right, workspace->right_panel, expanded || !left_visible, right_content);
     const bool files_visible = left_visible && active_left.empty();
-    if (!left.empty()) {
+    if (!bottom.empty()) {
+      auto active_bottom = make_panel(bottom, workspace->bottom_panel, true, bottom_content);
+      bottom_rail = SidePanelRail(actions, std::move(bottom), SidePanelSide::Bottom, std::move(active_bottom), false);
+    }
+    if (viewport != ViewportClass::Compact) {
       left_rail = SidePanelRail(actions, std::move(left), SidePanelSide::Left, std::move(active_left), files_visible);
     }
     if (!right.empty()) {
@@ -3528,13 +3668,71 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
     }
   }
 #endif
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+  const auto terminal = actions.terminal;
+  const bool terminal_selected = workspace->bottom_panel.Get() == builtin_terminal_panel_id;
+  const bool terminal_visible = terminal->visible.Get();
+  Lifecycle([actions, workspace, terminal] {
+    // Restored selections initialize the tool outside composition, like a rail click.
+    actions.tasks.Post([workspace, terminal] {
+      if (workspace->bottom_panel.Get() == builtin_terminal_panel_id) terminal->Show();
+      else {
+        terminal->visible = false;
+        terminal->focused = false;
+      }
+    });
+  }, terminal_selected);
+  if (terminal_selected && terminal_visible && terminal->tool) bottom_content = BuiltinTerminalPanel(actions);
+  auto terminal_button = WorkbenchRailButton(app::images::code_block, l10n::terminal, "toggle-terminal",
+      terminal_selected, [actions, workspace, terminal] {
+        if (!actions.Available() || terminal->close_requested || terminal->closing) return;
+        const bool selected = workspace->bottom_panel.Get() == builtin_terminal_panel_id;
+        workspace->bottom_panel = selected ? std::string{} : std::string(builtin_terminal_panel_id);
+        if (selected) {
+          terminal->visible = false;
+          terminal->focused = false;
+        } else {
+          terminal->Show();
+        }
+        actions.folio->Persist(*workspace);
+      }).With(Enabled(actions.Available()));
+  bottom_rail = Column{std::move(bottom_rail), std::move(terminal_button)}
+      .With(CrossAlign(CrossAxisAlignment::Center));
+#endif
+  const auto& theme = UseTheme();
+  if (!left_rail && viewport != ViewportClass::Compact) {
+    left_rail = WorkbenchRailButton(app::images::folder, l10n::files, "side-panel-files", left_visible,
+        [actions, workspace] {
+          workspace->left_panel = std::string{};
+          workspace->prefer_right_panel = false;
+          actions.sidebar_open = !actions.sidebar_open.Get();
+          actions.folio->Persist(*workspace);
+        });
+  }
+  auto settings = WorkbenchRailButton(app::images::settings, l10n::settings, "open-settings", false,
+      [actions] { actions.Execute(FolioCommand::Settings); })
+      .With(Enabled(actions.CanExecute(FolioCommand::Settings)));
+  auto rail = LeftWorkbenchRail(std::move(left_rail), std::move(bottom_rail), std::move(settings))
+      .With(Frame{.width = 40.0F}, Background(theme.colors.surface_container));
+  // Keep this split present even while a selected contribution is temporarily unavailable.
+  auto center = EditorWithBottomPanel(DocumentArea(actions), true, std::move(bottom_content), sizes.bottom_panel,
+      [actions, workspace](float height) {
+        workspace->pane_sizes.Update([height](PaneSizes& next) {
+          next.bottom_panel.height = std::clamp(height, min_bottom_panel_height, max_bottom_panel_height);
+        });
+        actions.folio->Persist(*workspace);
+      });
+  if (actions.modal_sidebar || (!desktop && viewport == ViewportClass::Compact)) {
+    return Row{std::move(rail), std::move(center).With(Grow())}
+        .With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+  }
   const bool right_visible = static_cast<bool>(right_content);
   if (left_visible && !left_content) left_content = Sidebar(actions, desktop);
   const bool split = left_visible || right_visible;
   auto panes = SplitLayout{
       left_visible ? Column{std::move(left_content).With(Grow())}
           .With(sizes.sidebar, sizes.sidebar_grow, CrossAlign(CrossAxisAlignment::Stretch)).Key("sidebar") : View{},
-      DocumentArea(actions).With(split ? sizes.documents : Frame{}, split ? sizes.documents_grow : Grow{})
+      std::move(center).With(split ? sizes.documents : Frame{}, split ? sizes.documents_grow : Grow{})
           .Key("documents"),
       right_visible ? Column{std::move(right_content).With(Grow())}
           .With(sizes.right_panel, sizes.right_panel_grow, CrossAlign(CrossAxisAlignment::Stretch)).Key("right-panel") : View{},
@@ -3556,7 +3754,7 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
     });
     actions.folio->Persist(*workspace);
   }).With(Grow());
-  return Row{std::move(left_rail), std::move(panes), std::move(right_rail)}
+  return Row{std::move(rail), std::move(panes), std::move(right_rail)}
       .With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
@@ -3793,6 +3991,7 @@ void InstallFolioWithWorkspace(ApplicationContext& context, std::shared_ptr<Work
 
 void InstallWorkbench(WindowContext& context) {
   InstallBrowser(context);
+  InstallNotificationBubbles(context);
   const auto folio = UseService<FolioState>();
 #ifdef FREEIDE_HAS_DESKTOP_PLUGINS
   context.Provide(std::make_shared<EditorPluginService>(EditorPluginService{folio->file_plugins, {}}));
@@ -3807,8 +4006,10 @@ void InstallWorkbench(WindowContext& context) {
     workspace->sidebar_visible = record->sidebar_visible;
     workspace->left_panel = std::move(record->left_panel);
     workspace->right_panel = std::move(record->right_panel);
+    workspace->bottom_panel = std::move(record->bottom_panel);
     workspace->pane_sizes.Update([&](PaneSizes& sizes) {
       sizes.sidebar.width = std::clamp(record->sidebar_width, *sizes.sidebar.min_width, *sizes.sidebar.max_width);
+      sizes.bottom_panel.height = std::clamp(record->bottom_panel_height, min_bottom_panel_height, max_bottom_panel_height);
       sizes.right_panel.width = std::clamp(record->right_panel_width, *sizes.right_panel.min_width,
                                           *sizes.right_panel.max_width);
     });
@@ -3840,6 +4041,9 @@ void InstallWorkbench(WindowContext& context) {
     }
     workspace->tabs = std::move(tabs);
   }
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+  context.Provide(std::make_shared<TerminalWindowService>());
+#endif
   context.Provide(std::move(workspace));
 }
 
@@ -3865,7 +4069,28 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
       folio, workspace, application, window, UseService<FilePicker>(), UseService<Resources>(),
       UseTaskScope(), application_tasks, UseDialog(), UseViewHandle(),
       UseViewHandle(), sidebar_open, modal_sidebar,
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+      UseService<TerminalWindowService>(),
+#endif
   };
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+  Lifecycle([terminal = actions.terminal, application_tasks] {
+    return [terminal, application_tasks] {
+      // Forced platform teardown still retains the tool until shutdown settles.
+      if (!std::exchange(terminal->close_requested, true)) {
+        application_tasks.Launch([terminal]() -> Task<void> {
+          try {
+            co_await terminal->CloseAsync();
+          } catch (const std::exception& failure) {
+            std::fprintf(stderr, "FreeIDE terminal shutdown: %s\n", failure.what());
+          } catch (...) {
+            std::fprintf(stderr, "FreeIDE terminal shutdown failed\n");
+          }
+        });
+      }
+    };
+  }, workspace);
+#endif
   Lifecycle([folio, workspace, window] {
     workspace->window = window;
     folio->windows.push_back(workspace);
@@ -3944,6 +4169,11 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
 #endif
 
   const auto on_key = [actions, settings](const KeyEvent& event) {
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+    // Terminal control chords belong to the terminal, not document commands.
+    if (actions.workspace->bottom_panel.Get() == builtin_terminal_panel_id &&
+        actions.terminal->visible.Get() && actions.terminal->focused) return false;
+#endif
     if (event.type != KeyEventType::Down) {
       return false;
     }
@@ -3998,7 +4228,7 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
   }
   const auto content = Column {
     WorkbenchBar(actions, false),
-    DocumentArea(actions).With(Grow()),
+    WorkbenchPanes(actions, false, viewport),
   }.With(CrossAlign(CrossAxisAlignment::Stretch)).Key("workspace-content");
   auto layout = modal_sidebar || sidebar_open.Get()
       ? DrawerLayout(content, StartDrawer(Sidebar(actions, false)).Open(sidebar_open)

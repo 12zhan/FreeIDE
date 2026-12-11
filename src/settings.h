@@ -13,6 +13,7 @@
 #include "navigation_dialog.h"
 #include "shortcuts.h"
 #include "syntax_highlight.h"
+#include "../plugin-sdk/freeide_terminal_preferences.h"
 
 namespace huxerui {
 class DialogContext;
@@ -47,6 +48,8 @@ struct StatusBarSettings {
   bool operator==(const StatusBarSettings&) const = default;
 };
 
+using TerminalPreferences = freeide::plugins::TerminalPreferences;
+
 /// Application preferences shared across windows, independent of documents and editor history.
 struct FolioSettings {
   std::string theme{"parchment"};
@@ -54,6 +57,7 @@ struct FolioSettings {
   EditorSettings editor;
   ShortcutOverrides shortcuts;
   StatusBarSettings status_bar;
+  TerminalPreferences terminal;
 
   bool operator==(const FolioSettings&) const = default;
 };

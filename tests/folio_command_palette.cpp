@@ -237,7 +237,8 @@ void WorkspaceStorage(const File& directory) {
                     {.id = 12, .name = "Notes.md", .folder = 1, .relative = {"Meeting", "Notes.md"}}},
            .selected = 12, .sidebar_width = 310.0F, .sidebar_visible = false,
            .left_panel = "freeide.example.side-panel:counter-left", .right_panel = "freeide.example.side-panel:counter-right",
-           .right_panel_width = 250.0F},
+           .right_panel_width = 250.0F, .bottom_panel = "freeide.test.native-editor:bottom",
+            .bottom_panel_height = 210.0F},
           {.id = "second", .folders = {{1, "Shared", {}}},
            .tabs = {{.id = 16, .name = "settings.json", .folder = 1, .relative = {"settings.json"}}}, .selected = 16},
       },
@@ -260,8 +261,20 @@ void WorkspaceStorage(const File& directory) {
   const auto file = directory.Child("workspace.json");
   auto text = file.ReadString().Value();
   auto legacy = nlohmann::json::parse(text);
+  legacy["windows"][0].erase("bottom_panel");
+  legacy["windows"][0].erase("bottom_panel_height");
+  Check(file.WriteString(legacy.dump()), "Write a workspace saved before bottom panels existed");
+  const auto legacy_window = WorkspaceStore(directory).Get().windows.front();
+  auto expected_legacy = remaining.windows.front();
+  expected_legacy.bottom_panel.clear();
+  expected_legacy.bottom_panel_height = default_bottom_panel_height;
+  Check(legacy_window == expected_legacy,
+        "Old records default to a closed bottom panel without changing existing window metadata");
+  store.Set({.active_window = remaining.active_window, .windows = {legacy_window}});
+  Check(WorkspaceStore(directory).Get().windows.front() == legacy_window,
+        "Saving and reopening a legacy window preserves its default bottom panel height");
   legacy.erase("recent");
-  Check(file.WriteString(legacy.dump()), "Write a workspace saved before recent locations existed");
+  Check(file.WriteString(legacy.dump()), "Restore the legacy recent-location migration fixture");
   const auto migrated = WorkspaceStore(directory).Get().recent;
   Check(migrated.size() == 1 && migrated.front().kind == RecentKind::Folder && migrated.front().name == "Project",
         "A previously mounted folder is migrated into the recent list");
@@ -629,7 +642,8 @@ void FindReplaceFlow(const char* package_path, Size viewport) {
     const auto count_bounds = count.One().bounds;
     const auto previous_bounds = previous.One().bounds;
     const auto next_bounds = next.One().bounds;
-    Check(query_bounds.width >= 180.0F && count_bounds.y >= query_bounds.y &&
+    // The compact workbench reserves 40 logical units for the persistent tools rail.
+    Check(query_bounds.width >= 140.0F && count_bounds.y >= query_bounds.y &&
               count_bounds.y + count_bounds.height <= query_bounds.y + query_bounds.height &&
               previous_bounds.y == query_bounds.y && next_bounds.y == query_bounds.y &&
               previous_bounds.width <= 32.0F && next_bounds.width <= 32.0F,

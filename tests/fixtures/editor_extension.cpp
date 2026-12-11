@@ -1,5 +1,6 @@
 #include <freeide_editor.h>
 #include <freeide_settings_page.h>
+#include <freeide_side_panel.h>
 #include <huxerui/huxerui.h>
 #include <huxerui/pluginkit/plugin.h>
 
@@ -118,8 +119,21 @@ private:
   State<TextEditingValue> value_{TextEditingValue{}};
 };
 
+class BottomPanel final : public fp::SidePanel {
+public:
+  explicit BottomPanel(const hpk::PluginContext& context) : context_(context) { Record(context_, "bottom-create"); }
+  ~BottomPanel() override { Record(context_, "bottom-destroy"); }
+  View Content() override {
+    Record(context_, "bottom-content");
+    return Text("Native bottom panel").Key("fixture-bottom-body");
+  }
+private:
+  const hpk::PluginContext& context_;
+};
+
+constexpr auto BottomFactory = hpk::BindExtension<fp::SidePanel, BottomPanel>(fp::SidePanels);
 constexpr auto EditorFactory = hpk::BindExtension<fp::EditorExtension, ModalEditor>(fp::EditorExtensions);
 constexpr auto SettingsFactory = hpk::BindExtension<fp::SettingsPage, Preferences>(fp::SettingsPages);
 } // namespace
 
-HPK_EXPORT_PLUGIN(Activate, Deactivate, EditorFactory, SettingsFactory)
+HPK_EXPORT_PLUGIN(Activate, Deactivate, EditorFactory, SettingsFactory, BottomFactory)

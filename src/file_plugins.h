@@ -65,7 +65,8 @@ public:
   huxerui::State<PackageWork> package_work{PackageWork::Idle};
 
   huxerui::Task<void> Initialize();
-  huxerui::Task<huxerui::pluginkit::UpgradeStatus> Install(huxerui::File directory, std::string digest,
+  huxerui::Task<huxerui::pluginkit::UpgradeStatus> Install(huxerui::File source,
+      huxerui::pluginkit::PackageApproval approval,
       std::optional<std::string> installed_digest);
   const std::vector<huxerui::pluginkit::PluginInfo>& Catalog() const;
   void Refresh();
@@ -104,9 +105,11 @@ private:
 
 void RegisterFilePluginContracts(huxerui::pluginkit::PluginManager& manager);
 void ValidateFilePlugin(const huxerui::pluginkit::PackageInfo& package);
-huxerui::pluginkit::PackageInfo InspectFilePlugin(const huxerui::File& directory);
+huxerui::Task<huxerui::pluginkit::PackageInspection> InspectFilePlugin(
+    std::shared_ptr<huxerui::pluginkit::PluginManager> manager, huxerui::File source);
 huxerui::Task<huxerui::pluginkit::UpgradeStatus> CommitFilePlugin(
-    std::shared_ptr<huxerui::pluginkit::PluginManager> manager, huxerui::File directory, std::string digest,
+    std::shared_ptr<huxerui::pluginkit::PluginManager> manager, huxerui::File source,
+    huxerui::pluginkit::PackageApproval approval,
     std::optional<std::string> installed_digest);
 
 } // namespace folio

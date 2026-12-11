@@ -61,10 +61,8 @@ class PackagePluginSdkTest(unittest.TestCase):
         self.assertEqual(sdk.find_host_build(self.preview, "android-arm64", self.version)[0], active)
 
     def test_archives_include_matching_sdk_metadata_and_android_runtime(self):
-        sdk_root = self.root / "sdk"
         cpp_abi = "test-abi"
-        for member in sdk.SDK_FILES + sdk.ANDROID_FILES:
-            self.write(sdk_root / member, cpp_abi if member == "cpp-abi.txt" else member)
+        fingerprint = "a" * 64
         huxerui_home = self.root / "huxerui"
         huxerui_dir = huxerui_home / "lib/cmake/HuxerUI"
         ndk = self.root / "ndk"
@@ -74,16 +72,25 @@ class PackagePluginSdkTest(unittest.TestCase):
         cache = {"HuxerUI_DIR": str(huxerui_dir), "HUXERUI_HOME": str(huxerui_home), "ANDROID_NDK": str(ndk),
                  "ANDROID_PLATFORM": "android-23", "ANDROID_STL": "c++_shared"}
 
-        for platform, target, config in (("windows-x86_64", "windows-x86_64-msvc", "Release"),
-                                         ("android-arm64", "android-arm64-v8a", "RelWithDebInfo")):
-            with self.subTest(platform=platform):
+        for platform, target, config, tool in (
+                ("windows-x86_64", "windows-x86_64-msvc", "Release", "hpk.exe"),
+                ("android-arm64", "android-arm64-v8a", "RelWithDebInfo", "hpk"),
+                ("android-arm64", "android-arm64-v8a", "RelWithDebInfo", "hpk.exe")):
+            with self.subTest(platform=platform, tool=tool):
+                sdk_root = self.root / f"sdk-{platform}-{tool}"
+                for member in sdk.SDK_FILES + sdk.ANDROID_FILES:
+                    data = cpp_abi if member == "cpp-abi.txt" else fingerprint if member == "hpk.sources" else member
+                    self.write(sdk_root / member, data)
+                (sdk_root / tool).write_bytes(b"MZ\x00\x00" if tool == "hpk.exe" else b"\x7fELF")
+                # Exported upstream headers need not all appear in SDK_FILES.
+                self.write(sdk_root / "huxerui/pluginkit/extra.h", "extra upstream header")
                 archive = sdk.package_sdk(sdk_root, platform, self.version, cache, self.root / "dist")
                 prefix = f"FreeIDE-plugin-sdk-{self.version}-{platform}"
                 self.assertEqual(archive.name, f"{prefix}.zip")
                 with ZipFile(archive) as sdk_zip:
                     self.assertIsNone(sdk_zip.testzip())
                     files = {name.removeprefix(f"{prefix}/") for name in sdk_zip.namelist()}
-                    expected = set(sdk.SDK_FILES) | {"LICENSE", "sdk.json"}
+                    expected = set(sdk.SDK_FILES) | {"LICENSE", "sdk.json", tool, "huxerui/pluginkit/extra.h"}
                     metadata = {"schema": 1, "freeide_version": self.version, "target": target,
                                 "configuration": config, "cpp_abi": cpp_abi, "huxerui_version": "0.5.5"}
                     if platform == "android-arm64":
@@ -91,8 +98,22 @@ class PackagePluginSdkTest(unittest.TestCase):
                         metadata["android"] = {"abi": "arm64-v8a", "ndk_version": "29.0.14206865",
                                                "platform": "android-23", "stl": "c++_shared"}
                     self.assertEqual(files, expected)
-                    self.assertTrue({"freeide_editor.h", "freeide_settings_page.h", "freeide_status_bar.h"} <= files)
+                    self.assertTrue({"freeide_editor.h", "freeide_settings_page.h", "freeide_status_bar.h",
+                                     "PluginKitHostTool.cmake", "hpk.sources", "THIRD_PARTY_NOTICES-hpk.txt",
+                                     "huxerui/pluginkit/detail/remote_view.h"} <= files)
+                    self.assertNotIn("pack_fpk.py", files)
+                    self.assertEqual(sdk_zip.read(f"{prefix}/{tool}"), (sdk_root / tool).read_bytes())
+                    self.assertEqual(sdk_zip.read(f"{prefix}/hpk.sources").decode(), fingerprint)
                     self.assertEqual(json.loads(sdk_zip.read(f"{prefix}/sdk.json")), metadata)
+
+        self.write(sdk_root / "hpk.sources", "invalid fingerprint")
+        with self.assertRaisesRegex(RuntimeError, "Invalid upstream hpk source fingerprint"):
+            sdk.package_sdk(sdk_root, "android-arm64", self.version, cache, self.root / "dist")
+        self.write(sdk_root / "hpk.sources", fingerprint)
+        (sdk_root / "hpk.exe").write_bytes(b"\x7fELF")
+        with self.assertRaisesRegex(RuntimeError, "requires the Windows prebuilt hpk.exe"):
+            sdk.package_sdk(sdk_root, "windows-x86_64", self.version, cache, self.root / "dist")
+        (sdk_root / "hpk.exe").write_bytes(b"MZ\x00\x00")
 
         self.write(sdk_root / sdk.ANDROID_FILES[-1], "")
         with self.assertRaisesRegex(RuntimeError, "Missing or empty file: .*libhpk_runtime.so"):

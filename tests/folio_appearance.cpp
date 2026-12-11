@@ -634,8 +634,8 @@ void ProjectPanelLayout(const std::shared_ptr<PlatformResources>& resources) {
 }
 
 struct PluginInstallFixture {
-  State<PluginInstallStatus> status{PluginInstallStatus{.filename = "side-panel-android-arm64.fpk",
-      .progress = 0.42F, .log = {"Extracting resources"}}};
+  State<PluginInstallStatus> status{PluginInstallStatus{.filename = "side-panel-android-arm64.hpk",
+      .log = {"Installing native bundle"}}};
   bool approved = false;
 };
 
@@ -648,7 +648,7 @@ void PluginInstallLayout(const std::shared_ptr<PlatformResources>& resources) {
       return Column{
           Button("Review test package").OnClick([dialog, fixture] {
             dialog.Show(PluginInstallConfirmation,
-                PluginPackagePreview{"side-panel-android-arm64.fpk", "freeide.example.side-panel", "1.0.0",
+                PluginPackagePreview{"side-panel-android-arm64.hpk", "freeide.example.side-panel", "1.0.0",
                     "android-arm64-v8a", {"freeide.side-panels", "freeide.side-panels"}},
                 std::function<void()>([] {}), std::function<void()>([fixture] { fixture->approved = true; }));
           }),
@@ -660,7 +660,7 @@ void PluginInstallLayout(const std::shared_ptr<PlatformResources>& resources) {
     context.Provide(fixture);
   }}});
   UiTest ui(app, {.viewport = {320.0F, 520.0F}, .resource_provider = resources});
-  Check(ui.Find(UiSelector::Text("42%")).Exists(), "Extraction shows numeric progress");
+  Check(ui.Find(UiSelector::Text("Installing plugin…")).Exists(), "Native installation shows its actual working phase");
   const auto log = ui.Find(UiSelector::Key("plugin-install-log"));
   Check(!log.Exists(), "Routine installation details start collapsed");
   fixture->status.Update([](PluginInstallStatus& next) {

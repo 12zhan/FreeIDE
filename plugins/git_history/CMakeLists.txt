@@ -44,7 +44,7 @@ else ()
 endif ()
 
 set(FREEIDE_PLUGIN_SDK "" CACHE PATH "FreeIDE plugin SDK directory for the selected build configuration")
-foreach (sdk_file IN ITEMS PluginKit.cmake freeide_side_panel.h freeide_project.h cpp-abi.txt LICENSE-Lib-PluginKit.txt pack_fpk.py)
+foreach (sdk_file IN ITEMS PluginKit.cmake freeide_side_panel.h freeide_project.h cpp-abi.txt LICENSE-Lib-PluginKit.txt PluginKitHostTool.cmake)
     if (NOT EXISTS "${FREEIDE_PLUGIN_SDK}/${sdk_file}")
         message(FATAL_ERROR "Set FREEIDE_PLUGIN_SDK to the output of FreeIDE-plugin-sdk with ${sdk_file}")
     endif ()

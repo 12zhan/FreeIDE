@@ -5,13 +5,16 @@ endif ()
 include(FetchContent)
 FetchContent_Declare(freeide_pluginkit
     GIT_REPOSITORY https://github.com/HuxerUI/Lib-PluginKit.git
-    GIT_TAG e33d3c2605a36565aea6474e2133b129ef48c77b
+    GIT_TAG 973979548154ceeb0459d168f1da944f171eadf5
 )
 # The SDK CLI configures the Android library graph and Gradle configures the NDK
 # build separately. Allow both to use the same offline checkout.
 set(FETCHCONTENT_SOURCE_DIR_FREEIDE_PLUGINKIT "$ENV{FETCHCONTENT_SOURCE_DIR_FREEIDE_PLUGINKIT}"
     CACHE PATH "Local checkout of the pinned Lib-PluginKit revision")
+set(HPK_ARCHIVE_SOURCE_DIR "$ENV{HPK_ARCHIVE_SOURCE_DIR}" CACHE PATH
+    "Local checkout of PluginKit's pinned Lib-Archive dependency")
 set(HPK_BUILD_GENERATOR OFF CACHE BOOL "Build the PluginKit contract generator" FORCE)
+set(HPK_USE_PREBUILT_HOST_TOOL ON CACHE BOOL "Use PluginKit's native prebuilt hpk")
 FetchContent_MakeAvailable(freeide_pluginkit)
 # Register the Android Java module in HuxerUI's library graph. The Gradle shell
 # includes that module along with the Java halves of the other HuxerUI libraries.
@@ -48,31 +51,28 @@ target_compile_definitions(FreeIDE PRIVATE FREEIDE_HAS_PLUGINKIT=1
     FREEIDE_PLUGIN_TARGET="${freeide_plugin_target}")
 target_include_directories(FreeIDE PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
 
-include("${CMAKE_CURRENT_LIST_DIR}/FpkMiniz.cmake")
-target_link_libraries(FreeIDE PRIVATE freeide_fpk_miniz)
-get_target_property(fpk_miniz_license freeide_fpk_miniz FREEIDE_MINIZ_LICENSE)
-
 set(pluginkit_license "${freeide_pluginkit_SOURCE_DIR}/LICENSE")
 if (WIN32)
     add_custom_command(TARGET FreeIDE POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:HuxerUI::huxerui>" "$<TARGET_FILE_DIR:FreeIDE>"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${pluginkit_license}"
             "$<TARGET_FILE_DIR:FreeIDE>/LICENSE-Lib-PluginKit.txt"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${fpk_miniz_license}"
-            "$<TARGET_FILE_DIR:FreeIDE>/LICENSE-miniz.txt"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${freeide_pluginkit_SOURCE_DIR}/prebuilt/hpk/THIRD_PARTY_NOTICES.txt"
+            "$<TARGET_FILE_DIR:FreeIDE>/THIRD_PARTY_NOTICES-PluginKit.txt"
         VERBATIM)
     if (HUXERUI_PACKAGE)
         get_target_property(app_install_component FreeIDE HUXERUI_APPLICATION_INSTALL_COMPONENT)
         install(FILES "${pluginkit_license}" DESTINATION . RENAME LICENSE-Lib-PluginKit.txt
             COMPONENT "${app_install_component}")
-        install(FILES "${fpk_miniz_license}" DESTINATION . RENAME LICENSE-miniz.txt
-            COMPONENT "${app_install_component}")
+        install(FILES "${freeide_pluginkit_SOURCE_DIR}/prebuilt/hpk/THIRD_PARTY_NOTICES.txt"
+            DESTINATION . RENAME THIRD_PARTY_NOTICES-PluginKit.txt COMPONENT "${app_install_component}")
     endif ()
 endif ()
 
-# The public SDK needs only the in-process headers and ABI stamp. When cross-
-# compiling, extract the ABI from the target binary built from upstream's stamp
-# source instead of running it, so the target compiler still determines the ABI.
+# The SDK carries public contracts, the target ABI stamp, and upstream's native
+# bundler. Extract a cross-compiled ABI from the target binary so its compiler
+# determines the stamp without running the target executable.
 set(sdk_directory "${CMAKE_CURRENT_BINARY_DIR}/plugin-sdk/FreeIDE/$<CONFIG>")
 if (CMAKE_CROSSCOMPILING)
     set(stamp_script "${CMAKE_CURRENT_LIST_DIR}/ReadPluginKitAbi.cmake")
@@ -95,11 +95,35 @@ if (ANDROID)
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${freeide_pluginkit_SOURCE_DIR}/cmake/PluginKitAndroid.cmake"
             "${sdk_directory}/PluginKitAndroid.cmake")
 endif ()
+# Export a tool for the SDK's consumer platform, never the build machine's hpk
+# when cross-compiling (for example Linux -> Windows).
+if (ANDROID)
+    _hpk_host_target(sdk_tool_platform)
+else ()
+    set(sdk_tool_platform "${freeide_plugin_target}")
+endif ()
+set(sdk_tool_name hpk)
+if (sdk_tool_platform STREQUAL "windows-x86_64-msvc")
+    set(sdk_tool_name hpk.exe)
+endif ()
+set(sdk_tool_directory "${freeide_pluginkit_SOURCE_DIR}/prebuilt/hpk/${sdk_tool_platform}")
+foreach (tool_file IN ITEMS "${sdk_tool_name}" hpk.sources)
+    if (NOT EXISTS "${sdk_tool_directory}/${tool_file}")
+        message(FATAL_ERROR "Pinned PluginKit is missing the ${sdk_tool_platform} prebuilt ${tool_file}")
+    endif ()
+endforeach ()
 add_custom_target(FreeIDE-plugin-sdk
     ${runtime_sdk_commands}
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${sdk_tool_directory}/${sdk_tool_name}" "${sdk_tool_directory}/hpk.sources"
+        "${sdk_directory}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${freeide_pluginkit_SOURCE_DIR}/prebuilt/hpk/THIRD_PARTY_NOTICES.txt"
+        "${sdk_directory}/THIRD_PARTY_NOTICES-hpk.txt"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${freeide_pluginkit_SOURCE_DIR}/include/huxerui"
         "${sdk_directory}/huxerui"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${freeide_pluginkit_SOURCE_DIR}/cmake/PluginKit.cmake"
+        "${freeide_pluginkit_SOURCE_DIR}/cmake/PluginKitHostTool.cmake"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_contract_identity.h"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_editor.h"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_status_bar.h"
@@ -108,7 +132,7 @@ add_custom_target(FreeIDE-plugin-sdk
         "${CMAKE_CURRENT_LIST_DIR}/freeide_icon_theme.h"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_side_panel.h"
         "${CMAKE_CURRENT_LIST_DIR}/freeide_project.h"
-        "${CMAKE_CURRENT_LIST_DIR}/pack_fpk.py" "${sdk_directory}"
+        "${sdk_directory}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${pluginkit_license}"
         "${sdk_directory}/LICENSE-Lib-PluginKit.txt"
     DEPENDS "${sdk_directory}/cpp-abi.txt"

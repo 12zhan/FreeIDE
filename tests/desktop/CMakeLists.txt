@@ -36,10 +36,10 @@ huxerui_add_resources(folio_desktop_plugin_tests ROOT ../../resources NAMESPACE 
 huxerui_use_library(folio_desktop_plugin_tests TARGET HuxerUI::CodeEditor PATH "${freeide_codeeditor_source_dir}")
 target_link_libraries(folio_desktop_plugin_tests PRIVATE
     SweetLine::sweetline_static HuxerUI::testing HuxerUI::PluginKit
-    nlohmann_json::nlohmann_json freeide_fpk_miniz PkgConfig::FOLIO_GIO PkgConfig::FOLIO_GTK4)
+    nlohmann_json::nlohmann_json PkgConfig::FOLIO_GIO PkgConfig::FOLIO_GTK4)
 _hpk_set_abi(folio_desktop_plugin_tests)
-add_dependencies(folio_desktop_plugin_tests freeide_editor_test_fixture_package)
+add_dependencies(folio_desktop_plugin_tests freeide_editor_test_fixture_package hpk)
 get_property(freeide_desktop_test_resources TARGET folio_desktop_plugin_tests PROPERTY HUXERUI_RESOURCE_PACKAGE)
 add_test(NAME folio.desktop_plugins COMMAND folio_desktop_plugin_tests
-    "${freeide_desktop_test_resources}" "${freeide_fixture_package}")
+    "${freeide_desktop_test_resources}" "${freeide_fixture_package}" "$<TARGET_FILE:hpk>")
 set_tests_properties(folio.desktop_plugins PROPERTIES TIMEOUT 30)

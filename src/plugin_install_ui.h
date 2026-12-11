@@ -16,14 +16,14 @@ struct PluginPackagePreview {
   std::string target;
   std::vector<std::string> extensions;
   std::string installed_version;
+  std::vector<std::string> bundle_targets;
 };
 
-enum class PluginInstallPhase { Extracting, Validating, Installing, Installed, RestartRequired, Failed };
+enum class PluginInstallPhase { Installing, Installed, RestartRequired, Failed };
 
 struct PluginInstallStatus {
   std::string filename;
-  PluginInstallPhase phase = PluginInstallPhase::Extracting;
-  float progress = 0.0F;
+  PluginInstallPhase phase = PluginInstallPhase::Installing;
   std::vector<std::string> log;
   bool operator==(const PluginInstallStatus&) const = default;
 };

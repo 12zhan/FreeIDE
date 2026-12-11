@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -67,7 +68,7 @@ std::size_t Count(const std::string& events, std::string_view event) {
   return result;
 }
 
-void PreparePackage(const File& directory) {
+void PreparePackage(const File& directory, bool invalid_metadata = false) {
   Check(directory.Child("plugin.so").IsFile(), "The native fixture module was built and staged");
   const nlohmann::json manifest{
       {"schema_version", 1}, {"id", plugin_id}, {"version", "1.0.0"},
@@ -75,7 +76,8 @@ void PreparePackage(const File& directory) {
       {"cpp_abi", hpk::detail::CppAbi},
       {"extensions", {{{"point", "freeide.editor-extensions"}},
           {{"point", "freeide.settings-pages"}, {"metadata", {
-              {"id", "preferences"}, {"title", "Native editor preferences"}, {"keywords", {"modal", "typing"}}}}}}},
+              {"id", "preferences"}, {"title", invalid_metadata ? "Invalid\nTitle" : "Native editor preferences"},
+              {"keywords", {"modal", "typing"}}}}}}},
   };
   Check(directory.Child("plugin.json").WriteString(manifest.dump(2)), "Write the matching native ABI manifest");
 }
@@ -97,6 +99,68 @@ void MetadataContracts(const hpk::PackageInfo& inspected) {
   reject({{"id", "preferences"}, {"title", "Preferences"}}, true);
 }
 
+std::string ShellQuote(std::string_view value) {
+  std::string quoted = "'";
+  for (const auto c : value) quoted += c == '\'' ? "'\\''" : std::string(1, c);
+  return quoted + "'";
+}
+
+void Bundle(const File& tool, const File& package, const File& output) {
+  const auto command = ShellQuote(tool.Path()) + " bundle " + ShellQuote(package.Path()) +
+      " --output " + ShellQuote(output.Path());
+  Check(std::system(command.c_str()) == 0, "Create a real native bundle with upstream hpk");
+}
+
+Task<void> BundleContracts(std::shared_ptr<hpk::PluginManager> manager, File package, File tool) {
+  TemporaryProfile temporary;
+  const File root(temporary.path.string());
+  const auto bundle = root.Child("native.hpk");
+  Bundle(tool, package, bundle);
+  const auto inspected = co_await folio::InspectFilePlugin(manager, bundle);
+  Check(inspected.approval && inspected.approval->bundle_digest &&
+        inspected.target == FREEIDE_PLUGIN_TARGET && inspected.bundle_targets.size() == 1,
+        "Native bundle inspection approves its full ZIP and selects the exact host target");
+  const auto renamed = root.Child("content-recognized.bin");
+  fs::copy_file(bundle.Path(), renamed.Path());
+  const auto renamed_inspection = co_await folio::InspectFilePlugin(manager, renamed);
+  Check(renamed_inspection.approval == inspected.approval,
+        "Bundle recognition uses contents regardless of filename suffix");
+  // A ZIP comment changes the exact container while preserving every selected payload byte.
+  {
+    std::fstream zip(bundle.Path(), std::ios::binary | std::ios::in | std::ios::out);
+    zip.seekp(-2, std::ios::end);
+    const char comment[] = {1, 0, 'x'};
+    zip.write(comment, sizeof(comment));
+    Check(static_cast<bool>(zip), "Change only the native ZIP container comment");
+  }
+  const auto changed = co_await folio::InspectFilePlugin(manager, bundle);
+  Check(changed.approval && changed.package.digest == inspected.package.digest &&
+        changed.approval->bundle_digest != inspected.approval->bundle_digest,
+        "Full bundle approval notices container changes with an unchanged payload");
+  bool mismatch = false;
+  try {
+    co_await manager->InstallPackage(bundle, *inspected.approval, {.mode = hpk::ExecutionMode::InProcess});
+  } catch (const hpk::Error& error) { mismatch = error.Code() == hpk::ErrorCode::ApprovalMismatch; }
+  Check(mismatch && manager->ListPlugins().empty(), "Reject a changed ZIP before committing installation");
+
+  const auto foreign = root.Child("foreign");
+  fs::create_directories(foreign.Path());
+  fs::copy_file(package.Child("plugin.so").Path(), foreign.Child("plugin.so").Path());
+  PreparePackage(foreign);
+  const auto contents = foreign.Child("plugin.json").ReadString();
+  Check(contents.Succeeded(), "Read the foreign-target fixture manifest");
+  auto manifest = nlohmann::json::parse(contents.Value());
+  manifest["target"] = std::string_view(FREEIDE_PLUGIN_TARGET) == "linux-x86_64-gnu" ?
+      "linux-aarch64-gnu" : "linux-x86_64-gnu";
+  Check(foreign.Child("plugin.json").WriteString(manifest.dump()), "Write the foreign-target fixture");
+  const auto foreign_bundle = root.Child("foreign.hpk");
+  Bundle(tool, foreign, foreign_bundle);
+  bool missing_target = false;
+  try { (void)co_await manager->InspectPackage(foreign_bundle); }
+  catch (const hpk::Error& error) { missing_target = error.Code() == hpk::ErrorCode::InvalidPackage; }
+  Check(missing_target, "Reject a native bundle without the exact host target");
+}
+
 struct Fixture {
   explicit Fixture(File directory) : profile(std::move(directory)) {}
   File profile;
@@ -107,7 +171,9 @@ struct Fixture {
   ce::Document second_document{"bravo"};
   State<bool> editors{false};
   State<bool> settings{false};
+  TaskScope tasks;
   bool initialized = false;
+  bool installed = false;
   bool disabled = false;
   std::string failure;
 };
@@ -171,7 +237,9 @@ TextInputResultCode SendText(UiTest& ui, TextInputCommandKind kind, std::string 
   return result.result_code;
 }
 
-void NativeHost(const File& profile, const File& package, const char* resources) {
+void NativeHost(const File& profile, const File& package, const File& tool, const char* resources) {
+  TemporaryProfile bundle_directory;
+  const File install_source((bundle_directory.path / "fixture.hpk").string());
   std::unique_ptr<Fixture> owner;
   const Application application(NativeFixture, {
       .show_debug_overlay = false,
@@ -179,16 +247,35 @@ void NativeHost(const File& profile, const File& package, const char* resources)
         owner = std::make_unique<Fixture>(profile);
         fixture = owner.get();
         auto& state = *owner;
-        PreparePackage(package);
-        const auto inspected = folio::InspectFilePlugin(package);
-        MetadataContracts(inspected);
-        state.plugins = std::make_shared<folio::FilePlugins>(profile, UseApplicationTaskScope());
+        state.tasks = UseApplicationTaskScope();
+        state.plugins = std::make_shared<folio::FilePlugins>(profile, state.tasks);
         context.Provide(std::make_shared<folio::SettingsStore>(std::nullopt));
         context.Provide(std::make_shared<folio::EditorPluginService>(folio::EditorPluginService{state.plugins}));
-        UseApplicationTaskScope().Launch([&]() -> Task<void> {
-          try { co_await state.plugins->Initialize(); }
-          catch (const std::exception& error) { state.failure = error.what(); }
-          state.initialized = true;
+        state.tasks.Launch([state = &state, package, tool, install_source]() -> Task<void> {
+          try {
+            const auto manager = std::shared_ptr<hpk::PluginManager>(state->plugins, &state->plugins->manager);
+            PreparePackage(package, true);
+            const auto rejected = co_await manager->InspectPackage(package);
+            Check(rejected.verification && !rejected.verification->accepted && !rejected.approval,
+                  "Host verifier rejects invalid settings metadata without issuing approval");
+            bool rejected_install = false;
+            try {
+              co_await manager->InstallPackage(package, {.digest = rejected.package.digest},
+                  {.mode = hpk::ExecutionMode::InProcess});
+            } catch (const hpk::Error& error) {
+              rejected_install = error.Code() == hpk::ErrorCode::PackageRejected;
+            }
+            Check(rejected_install && manager->ListPlugins().empty(),
+                  "Installation independently rejects invalid metadata without trusting a supplied digest");
+            PreparePackage(package);
+            const auto inspected = co_await folio::InspectFilePlugin(manager, package);
+            Check(inspected.approval.has_value(), "Validated native package receives a complete approval");
+            MetadataContracts(inspected.package);
+            co_await BundleContracts(manager, package, tool);
+            Bundle(tool, package, install_source);
+            co_await state->plugins->Initialize();
+          } catch (const std::exception& error) { state->failure = error.what(); }
+          state->initialized = true;
         });
       }},
   });
@@ -227,16 +314,25 @@ void NativeHost(const File& profile, const File& package, const char* resources)
         "Empty catalog mounts contain no plugin status items");
   // Keep the editor and its empty mount alive throughout the catalog change.
   // Installing before mounting cannot catch a stale empty EditorPluginMount.
-  const auto inspected = folio::InspectFilePlugin(package);
   const auto catalog_revision = state.plugins->revision.Get();
-  state.plugins->manager.InstallPackage(package, inspected.digest, {.mode = hpk::ExecutionMode::InProcess});
-  state.plugins->Refresh();
+  state.tasks.Launch([state = &state, package, tool, install_source]() -> Task<void> {
+    try {
+      const auto manager = std::shared_ptr<hpk::PluginManager>(state->plugins, &state->plugins->manager);
+      const auto inspected = co_await folio::InspectFilePlugin(manager, install_source);
+      Check(inspected.approval && inspected.approval->bundle_digest,
+            "Installation requires the inspected native bundle approval");
+      co_await state->plugins->Install(install_source, *inspected.approval, std::nullopt);
+      Check(Events(state->profile).empty(), "Catalog and metadata refresh leave native factories lazy");
+    } catch (const std::exception& error) { state->failure = error.what(); }
+    state->installed = true;
+  });
+  Wait(ui, [&] { return state.installed; }, "Inspect and install the native package asynchronously");
+  Check(state.failure.empty(), "Install the approved native package: " + state.failure);
   Check(state.plugins->ready.Get() && state.plugins->revision.Get() > catalog_revision,
         "Installing refreshes the catalog while it remains ready");
   const auto& pages = state.plugins->SettingsPages();
   Check(pages.size() == 1 && pages[0].id == settings_id && pages[0].title == "Native editor preferences" &&
         pages[0].keywords == std::vector<std::string>{"modal", "typing"}, "Register settings page metadata");
-  Check(Events(profile).empty(), "Catalog and metadata refresh leave native factories lazy");
   Check(!state.plugins->CreateSettingsPage("unknown:page"), "Unknown settings pages do not activate plugins");
 
   Wait(ui, [&] {
@@ -345,10 +441,10 @@ void NativeHost(const File& profile, const File& package, const char* resources)
 
 int main(int argc, char** argv) {
   try {
-    Check(argc == 3, "Pass resources and the built native fixture package directory");
+    Check(argc == 4, "Pass resources, the built native fixture package directory, and upstream hpk");
     TemporaryProfile temporary;
     const File package(argv[2]);
-    NativeHost(File(temporary.path.string()), package, argv[1]);
+    NativeHost(File(temporary.path.string()), package, File(argv[3]), argv[1]);
     std::cout << "Native desktop plugin integration passed\n";
     return 0;
   } catch (const std::exception& error) {

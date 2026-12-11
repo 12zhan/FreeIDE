@@ -30,11 +30,14 @@ SDK_FILES = (
     "huxerui/pluginkit/detail/abi.h",
     "huxerui/pluginkit/detail/extension.h",
     "huxerui/pluginkit/detail/invocation.h",
+    "huxerui/pluginkit/detail/remote_view.h",
     "huxerui/pluginkit/detail/streams.h",
     "huxerui/pluginkit/detail/wire.h",
     "huxerui/pluginkit/plugin.h",
     "PluginKit.cmake",
-    "pack_fpk.py",
+    "PluginKitHostTool.cmake",
+    "hpk.sources",
+    "THIRD_PARTY_NOTICES-hpk.txt",
     "LICENSE-Lib-PluginKit.txt",
 )
 ANDROID_FILES = ("PluginKitAndroid.cmake", f"runtime/{ANDROID_ABI}/libhpk_runtime.so")
@@ -106,7 +109,14 @@ def read_metadata(sdk, platform, version, cache):
         "huxerui_version": package_version.group(1),
     }
     if platform == "android-arm64":
-        ndk_properties = Path(cache["ANDROID_NDK"]) / "source.properties"
+        ndk = cache.get("ANDROID_NDK") or cache.get("CMAKE_ANDROID_NDK")
+        if not ndk and cache.get("CMAKE_TOOLCHAIN_FILE"):
+            toolchain = Path(cache["CMAKE_TOOLCHAIN_FILE"]).resolve()
+            if toolchain.name == "android.toolchain.cmake" and toolchain.parent.name == "cmake":
+                ndk = str(toolchain.parents[2])
+        if not ndk:
+            raise RuntimeError("The Android build does not identify its NDK")
+        ndk_properties = Path(ndk) / "source.properties"
         ndk_version = re.search(r"^Pkg\.Revision\s*=\s*(\S+)",
                                 require_file(ndk_properties).read_text(encoding="utf-8"), re.MULTILINE)
         if not ndk_version or cache.get("ANDROID_STL") != "c++_shared":
@@ -121,8 +131,18 @@ def read_metadata(sdk, platform, version, cache):
 
 
 def package_sdk(sdk, platform, version, cache, dist):
-    files = SDK_FILES + (ANDROID_FILES if platform == "android-arm64" else ())
+    # Desktop SDK tools run on their published platform, even when the app was
+    # cross-compiled on another host. Android SDKs carry the build host's tool.
+    tool = "hpk.exe" if platform == "windows-x86_64" or (sdk / "hpk.exe").is_file() else "hpk"
+    files = SDK_FILES + (tool,) + (ANDROID_FILES if platform == "android-arm64" else ())
     inputs = {name: require_file(sdk / name) for name in files}
+    if platform == "windows-x86_64":
+        with inputs[tool].open("rb") as executable:
+            if executable.read(2) != b"MZ":
+                raise RuntimeError("The Windows plugin SDK requires the Windows prebuilt hpk.exe")
+    fingerprint = inputs["hpk.sources"].read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise RuntimeError("Invalid upstream hpk source fingerprint")
     for header in sorted((sdk / "huxerui").rglob("*.h")):
         inputs[header.relative_to(sdk).as_posix()] = require_file(header)
     inputs["LICENSE"] = require_file(REPO_ROOT / "LICENSE")

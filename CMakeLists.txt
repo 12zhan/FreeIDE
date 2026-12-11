@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.24)
 
 # CMake initializes Apple deployment defaults during the first project() call.
 # Explicit settings and toolchains retain ownership of their target platform.
@@ -8,7 +8,7 @@ if (CMAKE_HOST_APPLE AND (NOT CMAKE_SYSTEM_NAME OR CMAKE_SYSTEM_NAME STREQUAL "D
     set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS deployment target")
 endif ()
 
-project(FreeIDE VERSION 0.1.1 LANGUAGES NONE)
+project(FreeIDE VERSION 0.2.0 LANGUAGES NONE)
 
 option(FREEIDE_BUILD_TESTS "Build FreeIDE C++ tests" OFF)
 # Linux desktop hosting is opt-in until its SDK/ABI is published for plugins.

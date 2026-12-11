@@ -37,6 +37,7 @@
 #include <freeide_file_handler.h>
 #endif
 #include "labels.h"
+#include "notification_bubble.h"
 #include "settings.h"
 #include "workspace_store.h"
 
@@ -1736,7 +1737,9 @@ View PluginsPage(DialogContext context, WorkbenchActions actions) {
   const bool busy = work != Work::Idle;
   Views notices;
   const auto& installation = actions.folio->plugin_install_status.Get();
-  if (!installation.filename.empty()) notices.Add(PluginInstallCard(installation).Key(installation.filename));
+  if (!installation.filename.empty() && installation.phase != PluginInstallPhase::Installed) {
+    notices.Add(PluginInstallCard(installation).Key(installation.filename));
+  }
   if (busy && work != Work::Installing) {
     notices.Add(Text(work == Work::Inspecting ? l10n::plugins_inspecting : l10n::working));
     notices.Add(ProgressBar());
@@ -1883,24 +1886,53 @@ void PluginInstallLog(const State<PluginInstallStatus>& status, PluginInstallPha
   });
 }
 
+void ShowPluginInstallLog(DialogHandle dialog, const PluginInstallStatus& installation) {
+  std::string log = installation.filename;
+  for (const auto& line : installation.log) {
+    log += '\n';
+    log += line;
+  }
+  dialog.Show(DialogFactory{[log = std::move(log)](DialogContext context) {
+    return ChoiceDialog(context, l10n::plugins_install_log, log, {{l10n::close, [] {}}});
+  }}, {.dismiss_on_outside_press = false});
+}
+
 Task<void> InstallPluginSource(std::shared_ptr<FilePlugins> plugins,
                                std::shared_ptr<const PluginSourceSnapshot> source,
                                huxerui::pluginkit::PackageApproval approval,
                                std::optional<std::string> installed_digest,
-                               State<PluginInstallStatus> status, std::shared_ptr<Resources> resources) {
+                               State<PluginInstallStatus> status, std::shared_ptr<Resources> resources,
+                               std::shared_ptr<NotificationCenter> notifications, DialogHandle dialog) {
   const auto text = [&](StringVariant label) { return resources->GetString(label); };
   using Phase = PluginInstallPhase;
   plugins->startup_error.clear();
+  auto title = l10n::plugins_installed;
+  auto tone = NotificationTone::Success;
+  std::string error_message;
   try {
     PluginInstallLog(status, Phase::Installing, text(l10n::plugins_installing));
     const auto result = co_await plugins->Install(source->bundle, std::move(approval), std::move(installed_digest));
     const bool restart = result == huxerui::pluginkit::UpgradeStatus::RestartRequired;
-    PluginInstallLog(status, restart ? Phase::RestartRequired : Phase::Installed,
-                     text(restart ? l10n::plugins_restart_required : l10n::plugins_installed));
+    if (restart) {
+      title = l10n::plugins_restart_required;
+      tone = NotificationTone::Warning;
+    }
+    PluginInstallLog(status, restart ? Phase::RestartRequired : Phase::Installed, text(title));
   } catch (const std::exception& error) {
-    PluginInstallLog(status, Phase::Failed, text(l10n::plugins_install_failed) + "\n" + error.what());
+    title = l10n::plugins_install_failed;
+    tone = NotificationTone::Error;
+    error_message = error.what();
+    PluginInstallLog(status, Phase::Failed, text(title) + "\n" + error_message);
   }
   plugins->package_work = FilePlugins::PackageWork::Idle;
+  const auto installation = status.Get();
+  auto message = installation.filename;
+  if (!error_message.empty()) message += "\n" + error_message;
+  notifications->Show(NotificationMessage{
+      .title = text(title), .text = std::move(message), .tone = tone,
+      .details = [dialog, installation] { ShowPluginInstallLog(dialog, installation); },
+      .duration = tone == NotificationTone::Error ? 0.0 : tone == NotificationTone::Warning ? 12.0 : 6.0,
+  });
 }
 
 } // namespace
@@ -1935,6 +1967,7 @@ void WorkbenchActions::PickPlugin() const {
 Task<void> WorkbenchActions::ConfirmPluginSource(std::shared_ptr<const PluginSourceSnapshot> source,
                                                 std::string filename) const {
   const auto self = *this;
+  const auto notifications = UseService<NotificationCenter>();
   const auto plugins = folio->file_plugins;
   using Work = FilePlugins::PackageWork;
   auto inspection = co_await InspectFilePlugin(
@@ -1955,14 +1988,13 @@ Task<void> WorkbenchActions::ConfirmPluginSource(std::shared_ptr<const PluginSou
     preview.installed_version = installed->package.version;
     installed_digest = installed->package.digest;
   }
-  const auto install = [self, plugins, source, approval = *inspection.approval, installed_digest,
+  const auto install = [self, plugins, notifications, source, approval = *inspection.approval, installed_digest,
                         filename = preview.filename] {
     if (plugins->package_work.Get() != Work::Idle) return;
     plugins->package_work = Work::Installing;
     self.folio->plugin_install_status = PluginInstallStatus{.filename = filename, .phase = PluginInstallPhase::Installing};
-    self.ShowPlugins();
     self.application_tasks.Launch(InstallPluginSource(plugins, source, approval, installed_digest,
-        self.folio->plugin_install_status, self.resources));
+        self.folio->plugin_install_status, self.resources, notifications, self.dialog));
   };
   // Each callback retains the snapshot until the confirmation's UI callbacks are released.
   self.dialog.Show(PluginInstallConfirmation, std::move(preview),
@@ -3793,6 +3825,7 @@ void InstallFolioWithWorkspace(ApplicationContext& context, std::shared_ptr<Work
 
 void InstallWorkbench(WindowContext& context) {
   InstallBrowser(context);
+  InstallNotificationBubbles(context);
   const auto folio = UseService<FolioState>();
 #ifdef FREEIDE_HAS_DESKTOP_PLUGINS
   context.Provide(std::make_shared<EditorPluginService>(EditorPluginService{folio->file_plugins, {}}));

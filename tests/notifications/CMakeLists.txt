@@ -1,0 +1,7 @@
+add_executable(folio_notification_tests ../notification_bubble.cpp ../../src/notification_bubble.cpp)
+huxerui_enable_codegen(folio_notification_tests)
+huxerui_add_resources(folio_notification_tests ROOT ../../resources NAMESPACE app)
+_huxerui_append_resource_package_input(folio_notification_tests "${HUXERUI_BUILTIN_RESOURCE_PACKAGE}")
+target_link_libraries(folio_notification_tests PRIVATE HuxerUI::testing)
+get_property(folio_notification_resources TARGET folio_notification_tests PROPERTY HUXERUI_RESOURCE_PACKAGE)
+add_test(NAME folio.notifications COMMAND folio_notification_tests "${folio_notification_resources}")

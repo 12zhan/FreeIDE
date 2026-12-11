@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <cstdio>
+#include <exception>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -28,6 +30,11 @@
 #include "file_open.h"
 #include "file_plugins.h"
 #include "editor_plugins.h"
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+#include "../plugins/terminal/terminal_plugin.h"
+#include <freeide_tool_focus.h>
+#include "project_panel_layout.h"
+#endif
 #ifdef FREEIDE_HAS_PLUGINKIT
 #include <array>
 #include <random>
@@ -273,6 +280,52 @@ const DockTree* PanelGroup(const DockTree& tree, std::string_view id) {
   }
   return nullptr;
 }
+
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+struct TerminalPaneSizes {
+  Frame workbench{.min_height = 80.0F};
+  Grow workbench_grow{1.0F};
+  Frame terminal{.height = 240.0F, .min_height = 100.0F};
+  Grow terminal_grow{0.0F};
+};
+
+// A window owns its built-in tool independently of the panel's mounted view.
+struct TerminalWindowService {
+  std::shared_ptr<freeide::plugins::ToolWindow> tool;
+  View content;
+  State<bool> visible{false};
+  State<TerminalPaneSizes> sizes{TerminalPaneSizes{}};
+  bool close_requested = false;
+  bool focused = false;
+  bool closing = false;
+
+  void Toggle() {
+    if (close_requested || closing) return;
+    if (!tool) {
+      auto created = freeide::plugins::CreateTerminalTool();
+      auto view = created->Content();
+      tool = std::move(created);
+      content = std::move(view);
+    }
+    visible = !visible.Get();
+    if (!visible.Get()) focused = false;
+  }
+
+  Task<void> CloseAsync() {
+    if (std::exchange(closing, true)) co_return;
+    visible = false;
+    std::exception_ptr failure;
+    try {
+      if (tool) co_await tool->CloseAsync();
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    content = {};
+    tool.reset();
+    if (failure) std::rethrow_exception(failure);
+  }
+};
+#endif
 
 struct Workspace {
   std::string id = UniqueName("window-");
@@ -583,6 +636,9 @@ public:
   ViewHandle palette_focus;
   State<bool> sidebar_open;
   bool modal_sidebar;
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+  std::shared_ptr<TerminalWindowService> terminal;
+#endif
 
   bool Available() const {
     return !workspace->picking.Get() && !workspace->closing.Get() &&
@@ -2550,9 +2606,26 @@ void WorkbenchActions::FinishClose() const {
     workspace->PruneFolders();
     folio->Persist(*workspace);
   } else {
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+    if (std::exchange(terminal->close_requested, true)) return;
+    application_tasks.Launch([self = *this]() -> Task<void> {
+      try {
+        co_await self.terminal->CloseAsync();
+      } catch (const std::exception& failure) {
+        self.Status({}, failure.what());
+        std::fprintf(stderr, "FreeIDE terminal shutdown: %s\n", failure.what());
+      } catch (...) {
+        std::fprintf(stderr, "FreeIDE terminal shutdown failed\n");
+      }
+      self.folio->Forget(*self.workspace);
+      self.workspace->allow_close = true;
+      self.window.Close();
+    });
+#else
     folio->Forget(*workspace);
     workspace->allow_close = true;
     window.Close();
+#endif
   }
 }
 
@@ -3406,9 +3479,7 @@ View Sidebar(WorkbenchActions actions, bool desktop) {
   }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface_container_low));
 }
 
-#ifdef FREEIDE_HAS_PLUGINKIT
-using freeide::plugins::SidePanelSide;
-
+#if defined(FREEIDE_HAS_PLUGINKIT) || defined(FREEIDE_HAS_BUILTIN_TERMINAL)
 freeide::plugins::ProjectContext ActiveProject(const Workspace& workspace) {
   const auto active = workspace.active_project.Get();
   Entry root;
@@ -3429,6 +3500,67 @@ freeide::plugins::ProjectContext ActiveProject(const Workspace& workspace) {
   return {std::move(id), root->name, reference, local};
 }
 
+#endif
+
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+[[huxerui::composable]]
+View WorkbenchTools(WorkbenchActions actions, View panes) {
+  const auto terminal = actions.terminal;
+  const auto& colors = UseTheme().colors;
+  const bool visible = terminal->visible.Get();
+  const auto sizes = terminal->sizes.Get();
+  View panel;
+  if (visible && terminal->tool) {
+    panel = Column{
+        Row{Text(l10n::terminal, TextRole::Label).With(Grow()),
+            IconButton(app::images::close, l10n::close)
+                .OnClick([terminal] { terminal->visible = false; terminal->focused = false; })
+                .With(Semantics{.identifier = "hide-terminal"})}
+            .With(Padding(EdgeInsets::Symmetric(8.0F, 2.0F)), CrossAlign(CrossAxisAlignment::Center)),
+        Divider(),
+        ProvideEnvironment(freeide::plugins::ToolFocusContext{[terminal](bool focused) { terminal->focused = focused; }, terminal.get()},
+            ProjectPanelBody(ActiveProject(*actions.workspace),
+                Scope([terminal] { return terminal->content; }))),
+    }.With(sizes.terminal, sizes.terminal_grow, CrossAlign(CrossAxisAlignment::Stretch),
+           Background(colors.surface_container_low)).Key("terminal-panel");
+  }
+  auto body = SplitLayout{
+      Column{View(panes).With(Grow())}
+          .With(visible ? sizes.workbench : Frame{}, visible ? sizes.workbench_grow : Grow{},
+                CrossAlign(CrossAxisAlignment::Stretch)).Key("workbench-panes"),
+      std::move(panel),
+  }.Orientation(Axis::Vertical)
+      .OnChanged([terminal](const std::vector<SplitChange>& changes) {
+        terminal->sizes.Update([&](TerminalPaneSizes& next) {
+          for (const auto& change : changes) {
+            if (change.index == 0) {
+              next.workbench = change.frame;
+              next.workbench_grow = change.grow;
+            } else {
+              next.terminal = change.frame;
+              next.terminal_grow = change.grow;
+            }
+          }
+        });
+      });
+  auto toggle = Button(l10n::terminal).OnClick([actions, terminal] {
+    if (actions.Available()) terminal->Toggle();
+  }).With(Enabled(actions.Available()),
+          Semantics{.identifier = "toggle-terminal", .selected = visible, .expanded = visible},
+          Background(visible ? colors.primary_container : Color::Transparent()));
+  return Column{
+      std::move(body).With(Grow()),
+      Divider(),
+      Row{std::move(toggle)}.With(Padding(EdgeInsets::Symmetric(6.0F, 2.0F)),
+                                 Background(colors.surface_container)),
+  }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+}
+#else
+View WorkbenchTools(WorkbenchActions, View panes) { return panes; }
+#endif
+
+#ifdef FREEIDE_HAS_PLUGINKIT
+using freeide::plugins::SidePanelSide;
 
 struct MountedSidePanel {
   std::shared_ptr<SidePanelHandle> handle;
@@ -3873,6 +4005,9 @@ void InstallWorkbench(WindowContext& context) {
     }
     workspace->tabs = std::move(tabs);
   }
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+  context.Provide(std::make_shared<TerminalWindowService>());
+#endif
   context.Provide(std::move(workspace));
 }
 
@@ -3898,7 +4033,28 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
       folio, workspace, application, window, UseService<FilePicker>(), UseService<Resources>(),
       UseTaskScope(), application_tasks, UseDialog(), UseViewHandle(),
       UseViewHandle(), sidebar_open, modal_sidebar,
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+      UseService<TerminalWindowService>(),
+#endif
   };
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+  Lifecycle([terminal = actions.terminal, application_tasks] {
+    return [terminal, application_tasks] {
+      // Forced platform teardown still retains the tool until shutdown settles.
+      if (!std::exchange(terminal->close_requested, true)) {
+        application_tasks.Launch([terminal]() -> Task<void> {
+          try {
+            co_await terminal->CloseAsync();
+          } catch (const std::exception& failure) {
+            std::fprintf(stderr, "FreeIDE terminal shutdown: %s\n", failure.what());
+          } catch (...) {
+            std::fprintf(stderr, "FreeIDE terminal shutdown failed\n");
+          }
+        });
+      }
+    };
+  }, workspace);
+#endif
   Lifecycle([folio, workspace, window] {
     workspace->window = window;
     folio->windows.push_back(workspace);
@@ -3977,6 +4133,10 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
 #endif
 
   const auto on_key = [actions, settings](const KeyEvent& event) {
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+    // Terminal control chords belong to the terminal, not document commands.
+    if (actions.terminal->visible.Get() && actions.terminal->focused) return false;
+#endif
     if (event.type != KeyEventType::Down) {
       return false;
     }
@@ -4005,7 +4165,7 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
   if (desktop) {
     return Column {
       WorkbenchBar(actions, true),
-      WorkbenchPanes(actions, true, viewport),
+      WorkbenchTools(actions, WorkbenchPanes(actions, true, viewport)),
     }.With(CrossAlign(CrossAxisAlignment::Stretch), SafeAreaPadding(), Background(theme.colors.background),
         PaintDropFeedback{workspace->drop_feedback.Get(), theme.colors.primary, theme.colors.surface,
                           theme.colors.on_surface_variant, file_icon, folder_icon},
@@ -4026,12 +4186,12 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
         });
   }
   if (!modal_sidebar && viewport != ViewportClass::Compact) {
-    return Column{WorkbenchBar(actions, false), WorkbenchPanes(actions, false, viewport)}
+    return Column{WorkbenchBar(actions, false), WorkbenchTools(actions, WorkbenchPanes(actions, false, viewport))}
         .With(SafeAreaPadding(), CrossAlign(CrossAxisAlignment::Stretch), Background(theme.colors.background));
   }
   const auto content = Column {
     WorkbenchBar(actions, false),
-    DocumentArea(actions).With(Grow()),
+    WorkbenchTools(actions, DocumentArea(actions).With(Grow())),
   }.With(CrossAlign(CrossAxisAlignment::Stretch)).Key("workspace-content");
   auto layout = modal_sidebar || sidebar_open.Get()
       ? DrawerLayout(content, StartDrawer(Sidebar(actions, false)).Open(sidebar_open)

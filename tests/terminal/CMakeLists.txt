@@ -1,0 +1,18 @@
+# Real PTY coverage is native Linux only. Android's command-only production
+# branch is compiled by the application/library graph, not simulated here.
+if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
+    return()
+endif ()
+if (NOT TARGET HuxerUI::testing OR NOT TARGET freeide_builtin_terminal)
+    message(FATAL_ERROR "Builtin terminal tests require HuxerUI::testing and freeide_builtin_terminal")
+endif ()
+
+add_executable(folio_terminal_tests ../builtin_terminal.cpp)
+target_compile_features(folio_terminal_tests PRIVATE cxx_std_20)
+huxerui_enable_codegen(folio_terminal_tests)
+huxerui_add_resources(folio_terminal_tests ROOT ../../resources NAMESPACE app)
+_huxerui_append_resource_package_input(folio_terminal_tests "${HUXERUI_BUILTIN_RESOURCE_PACKAGE}")
+target_link_libraries(folio_terminal_tests PRIVATE freeide_builtin_terminal HuxerUI::testing)
+get_property(folio_terminal_resources TARGET folio_terminal_tests PROPERTY HUXERUI_RESOURCE_PACKAGE)
+add_test(NAME folio.terminal COMMAND folio_terminal_tests "${folio_terminal_resources}")
+set_tests_properties(folio.terminal PROPERTIES TIMEOUT 60)

@@ -25,6 +25,8 @@ SDK_FILES = (
     "freeide_icon_theme.h",
     "freeide_project.h",
     "freeide_side_panel.h",
+    "freeide_tool_window.h",
+    "freeide_tool_focus.h",
     "huxerui/pluginkit.h",
     "huxerui/pluginkit/contract.h",
     "huxerui/pluginkit/detail/abi.h",

@@ -140,6 +140,32 @@ huxerui_use_library(${PROJECT_NAME}
         PATH "${freeide_codeeditor_source_dir}"
 )
 
+# Resolve the same pinned source during native builds and Android graph discovery.
+# The environment override also reaches the SDK CLI's separate graph configure.
+set(FREEIDE_TERMINAL_SOURCE_DIR "" CACHE PATH "Source checkout of Lib-Terminal")
+set(freeide_terminal_source_dir "${FREEIDE_TERMINAL_SOURCE_DIR}")
+if (freeide_terminal_source_dir STREQUAL "")
+    set(freeide_terminal_source_dir "$ENV{FREEIDE_TERMINAL_SOURCE_DIR}")
+endif ()
+if (freeide_terminal_source_dir STREQUAL "")
+    FetchContent_Declare(freeide_terminal
+        GIT_REPOSITORY https://github.com/HuxerUI/Lib-Terminal.git
+        GIT_TAG cbf4c36288f20bdf699c7521f146c715a5f88e2b
+        SOURCE_SUBDIR _freeide_source_only
+    )
+    FetchContent_MakeAvailable(freeide_terminal)
+    FetchContent_GetProperties(freeide_terminal SOURCE_DIR freeide_terminal_source_dir)
+endif ()
+cmake_path(ABSOLUTE_PATH freeide_terminal_source_dir BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
+if (NOT EXISTS "${freeide_terminal_source_dir}/CMakeLists.txt")
+    message(FATAL_ERROR "Lib-Terminal source checkout not found at '${freeide_terminal_source_dir}'. "
+        "Set FREEIDE_TERMINAL_SOURCE_DIR to a checkout of the pinned revision.")
+endif ()
+huxerui_use_library(${PROJECT_NAME}
+    TARGET HuxerUI::Terminal
+    PATH "${freeide_terminal_source_dir}"
+)
+
 if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     # Use the SweetLine source pinned by Lib-CodeEditor.
     set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
@@ -214,6 +240,11 @@ if (WIN32 OR ANDROID OR HUXERUI_LIBRARY_GRAPH_ONLY OR
 endif ()
 
 if(NOT HUXERUI_LIBRARY_GRAPH_ONLY)
+    # Built-in plugins consume the public interfaces directly, independent of
+    # optional dynamic PluginKit hosting and its SDK export target.
+    add_subdirectory(plugins/terminal)
+    target_link_libraries(${PROJECT_NAME} PRIVATE freeide_builtin_terminal)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE FREEIDE_HAS_BUILTIN_TERMINAL=1)
     target_compile_definitions(${PROJECT_NAME} PRIVATE FREEIDE_APP_VERSION="${PROJECT_VERSION}")
     target_compile_options(${PROJECT_NAME} PRIVATE $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/bigobj>)
     target_link_libraries(${PROJECT_NAME} PRIVATE nlohmann_json::nlohmann_json SweetLine::sweetline_static)

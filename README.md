@@ -74,6 +74,12 @@ Build each platform normally, then use the matching upstream `hpk bundle PACKAGE
 
 This is a breaking migration: the custom FreeIDE `.fpk` readers and Python packer are removed, and old `.fpk` packages are not accepted. Rebuild plugins against the new SDK and distribute native bundles. Historical clients and releases remain unchanged. See the [Material Icon Theme](plugins/material_icon/README.md) and [side panel](plugins/side_panel/README.md) examples.
 
+## Built-in terminal
+
+Use the **Terminal** strip below the workbench to show a resizable bottom tool window, then select **New Terminal**. The bundled module uses pinned [Lib-Terminal](https://github.com/HuxerUI/Lib-Terminal/tree/cbf4c36288f20bdf699c7521f146c715a5f88e2b); it is compiled into FreeIDE rather than installed as an external HPK. Windows uses ConPTY with `cmd.exe`; Linux/macOS use the local shell. New sessions start in the selected project's local directory when available. Hiding the panel preserves sessions; closing a tab or window awaits cleanup.
+
+Android, iOS and Web provide a clearly labeled **Application commands** console (`help`, `clear`, `pwd`, `project`, `echo`), because upstream does not provide local shell/PTY support on these platforms. See the [terminal module guide](plugins/terminal/README.md) for lifecycle and platform details.
+
 ## Files and sidebar
 
 The sidebar shows mounted directories under **External locations**, and **Recently opened** files and folders. Resize or hide the sidebar on desktop. On compact hosts, **Show sidebar** opens the drawer and the file name in the header opens the tab switcher.

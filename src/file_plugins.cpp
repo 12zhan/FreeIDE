@@ -61,13 +61,16 @@ SidePanelInfo ReadSidePanel(const hpk::ExtensionInfo& extension) {
       std::ranges::any_of(title, [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
     throw std::invalid_argument("A side panel needs a single-line title of at most 128 UTF-8 bytes.");
   }
-  if (side != "left" && side != "right") {
-    throw std::invalid_argument("A side panel must declare side 'left' or 'right'.");
+  if (side != "left" && side != "right" && side != "bottom") {
+    throw std::invalid_argument("A side panel must declare side 'left', 'right', or 'bottom'.");
   }
   if (!icon.empty() && !freeide::plugins::detail::IsIdentity(icon)) {
     throw std::invalid_argument("A side panel icon must be a valid icon name.");
   }
-  return {extension.PluginId() + ':' + id, title, side == "left" ? SidePanelSide::Left : SidePanelSide::Right, icon};
+  auto position = SidePanelSide::Bottom;
+  if (side == "left") position = SidePanelSide::Left;
+  if (side == "right") position = SidePanelSide::Right;
+  return {extension.PluginId() + ':' + id, title, position, icon};
 }
 
 #ifdef FREEIDE_HAS_DESKTOP_PLUGINS
@@ -247,6 +250,10 @@ void FilePlugins::Refresh() {
       startup_error = extension.PluginId() + ": " + error.what();
     }
   }
+  std::ranges::sort(panels, [](const SidePanelInfo& left, const SidePanelInfo& right) {
+    if (left.side != right.side) return left.side < right.side;
+    return left.id < right.id;
+  });
   side_panels_ = std::move(panels);
   side_panel_factories_ = std::move(panel_factories);
 

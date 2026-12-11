@@ -6,7 +6,7 @@ it does not use HPK loading or handwritten asynchronous SDK dispatch.
 
 Create one `CreateTerminalTool()` instance per workbench window on the UI thread.
 Keep that instance when hiding the panel, compose its `Content()` in the bounded
-bottom panel (the workbench starts at a resizable 240-unit height), and await `CloseAsync()`
+shared bottom panel (240-unit initial height, persisted between 96 and 480 units), and await `CloseAsync()`
 on window shutdown before releasing the owner. Factory construction and content
 composition do not launch a process or create a terminal session. The first
 session starts only when the user chooses **New Terminal**.

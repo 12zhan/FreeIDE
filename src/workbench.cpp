@@ -30,15 +30,14 @@
 #include "file_open.h"
 #include "file_plugins.h"
 #include "editor_plugins.h"
+#include "project_panel_layout.h"
 #ifdef FREEIDE_HAS_BUILTIN_TERMINAL
 #include "../plugins/terminal/terminal_plugin.h"
 #include <freeide_tool_focus.h>
-#include "project_panel_layout.h"
 #endif
 #ifdef FREEIDE_HAS_PLUGINKIT
 #include <array>
 #include <random>
-#include "project_panel_layout.h"
 #include "plugin_install_ui.h"
 #include "web_url.h"
 #include <freeide_file_handler.h>
@@ -261,6 +260,8 @@ struct PaneSizes {
   Grow sidebar_grow{0.0F};
   Frame right_panel{.width = default_sidebar_width, .min_width = 180.0F, .max_width = 280.0F};
   Grow right_panel_grow{0.0F};
+  Frame bottom_panel{.height = default_bottom_panel_height, .min_height = min_bottom_panel_height,
+                     .max_height = max_bottom_panel_height};
   Frame documents{.min_width = 160.0F};
   Grow documents_grow{1.0F};
   bool operator==(const PaneSizes&) const = default;
@@ -282,24 +283,18 @@ const DockTree* PanelGroup(const DockTree& tree, std::string_view id) {
 }
 
 #ifdef FREEIDE_HAS_BUILTIN_TERMINAL
-struct TerminalPaneSizes {
-  Frame workbench{.min_height = 80.0F};
-  Grow workbench_grow{1.0F};
-  Frame terminal{.height = 240.0F, .min_height = 100.0F};
-  Grow terminal_grow{0.0F};
-};
+constexpr std::string_view builtin_terminal_panel_id = "freeide.builtin-terminal";
 
 // A window owns its built-in tool independently of the panel's mounted view.
 struct TerminalWindowService {
   std::shared_ptr<freeide::plugins::ToolWindow> tool;
   View content;
   State<bool> visible{false};
-  State<TerminalPaneSizes> sizes{TerminalPaneSizes{}};
   bool close_requested = false;
   bool focused = false;
   bool closing = false;
 
-  void Toggle() {
+  void Show() {
     if (close_requested || closing) return;
     if (!tool) {
       auto created = freeide::plugins::CreateTerminalTool();
@@ -307,8 +302,7 @@ struct TerminalWindowService {
       tool = std::move(created);
       content = std::move(view);
     }
-    visible = !visible.Get();
-    if (!visible.Get()) focused = false;
+    if (!visible.Get()) visible = true;
   }
 
   Task<void> CloseAsync() {
@@ -342,6 +336,7 @@ struct Workspace {
   State<PaneSizes> pane_sizes{PaneSizes{}};
   State<std::string> left_panel{std::string{}};
   State<std::string> right_panel{std::string{}};
+  State<std::string> bottom_panel{std::string{}};
   State<bool> prefer_right_panel{false};
   State<bool> picking{false};
   State<bool> showing_open_issues{false};
@@ -451,6 +446,8 @@ struct FolioState {
         .files_open = workspace.files_open.Get(), .recents_open = workspace.recents_open.Get(),
         .left_panel = workspace.left_panel.Get(), .right_panel = workspace.right_panel.Get(),
         .right_panel_width = workspace.pane_sizes->right_panel.width.value_or(default_sidebar_width),
+        .bottom_panel = workspace.bottom_panel.Get(),
+        .bottom_panel_height = workspace.pane_sizes->bottom_panel.height.value_or(default_bottom_panel_height),
     };
     for (const auto& folder : workspace.folders.Get()) {
       if (const auto& unresolved = folder->unresolved.Get()) {
@@ -3455,14 +3452,6 @@ View Sidebar(WorkbenchActions actions, bool desktop) {
   const auto& theme = UseTheme();
   const auto& colors = theme.colors;
   const float row_height = desktop ? 32.0F * std::max(1.0F, UiFontScale(theme)) : 44.0F;
-  auto settings = ClickableRow(Row {
-    Text(l10n::settings, TextRole::Label).With(Grow()),
-    Glyph(app::images::chevron_right, colors.on_surface_variant, 13.0F),
-  }.With(Frame{.min_height = row_height}, Padding(EdgeInsets::Symmetric(9.0F, 3.0F)),
-         CrossAlign(CrossAxisAlignment::Center)),
-      theme, {.role = SemanticRole::Button, .label = l10n::settings, .identifier = "open-settings"},
-      [actions] { actions.Execute(FolioCommand::Settings); })
-      .With(Enabled(actions.CanExecute(FolioCommand::Settings)));
   return Column {
     Row {
       Text(l10n::files, TextRole::Label).With(Grow()),
@@ -3474,8 +3463,6 @@ View Sidebar(WorkbenchActions actions, bool desktop) {
     }.With(Padding(EdgeInsets::Symmetric(8.0F, 2.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
     Divider(),
     FilesSidebar(actions, desktop, row_height),
-    Divider(),
-    Column {settings}.With(Padding(EdgeInsets::Symmetric(8.0F, 6.0F)), CrossAlign(CrossAxisAlignment::Stretch)),
   }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface_container_low));
 }
 
@@ -3502,64 +3489,43 @@ freeide::plugins::ProjectContext ActiveProject(const Workspace& workspace) {
 
 #endif
 
+[[huxerui::composable]]
+View WorkbenchRailButton(const ImageResource& icon, StringVariant label, std::string id,
+                         bool selected, std::function<void()> activate) {
+  const auto& theme = UseTheme();
+  return IconButton(icon, label).OnClick(std::move(activate))
+      .With(Frame{.width = 36.0F, .height = 36.0F}, CornerRadius(theme.shapes.small), Tooltip(label),
+            Background(selected ? theme.colors.primary_container : Color::Transparent()),
+            Semantics{.identifier = std::move(id), .selected = selected, .expanded = selected});
+}
+
 #ifdef FREEIDE_HAS_BUILTIN_TERMINAL
 [[huxerui::composable]]
-View WorkbenchTools(WorkbenchActions actions, View panes) {
+View BuiltinTerminalPanel(WorkbenchActions actions) {
   const auto terminal = actions.terminal;
+  const auto workspace = actions.workspace;
   const auto& colors = UseTheme().colors;
-  const bool visible = terminal->visible.Get();
-  const auto sizes = terminal->sizes.Get();
-  View panel;
-  if (visible && terminal->tool) {
-    panel = Column{
-        Row{Text(l10n::terminal, TextRole::Label).With(Grow()),
-            Button(l10n::settings).OnClick([actions] { actions.ShowSettings("terminal-options"); })
-                .With(Semantics{.identifier = "terminal-open-settings"}),
-            IconButton(app::images::close, l10n::close)
-                .OnClick([terminal] { terminal->visible = false; terminal->focused = false; })
-                .With(Semantics{.identifier = "hide-terminal"})}
-            .With(Padding(EdgeInsets::Symmetric(8.0F, 2.0F)), CrossAlign(CrossAxisAlignment::Center)),
-        Divider(),
-        ProvideEnvironment(actions.folio->settings->Get().terminal,
-            ProvideEnvironment(freeide::plugins::ToolFocusContext{[terminal](bool focused) { terminal->focused = focused; }, terminal.get()},
-                ProjectPanelBody(ActiveProject(*actions.workspace),
-                    Scope([terminal] { return terminal->content; })))),
-    }.With(sizes.terminal, sizes.terminal_grow, CrossAlign(CrossAxisAlignment::Stretch),
-           Background(colors.surface_container_low)).Key("terminal-panel");
-  }
-  auto body = SplitLayout{
-      Column{View(panes).With(Grow())}
-          .With(visible ? sizes.workbench : Frame{}, visible ? sizes.workbench_grow : Grow{},
-                CrossAlign(CrossAxisAlignment::Stretch)).Key("workbench-panes"),
-      std::move(panel),
-  }.Orientation(Axis::Vertical)
-      .OnChanged([terminal](const std::vector<SplitChange>& changes) {
-        terminal->sizes.Update([&](TerminalPaneSizes& next) {
-          for (const auto& change : changes) {
-            if (change.index == 0) {
-              next.workbench = change.frame;
-              next.workbench_grow = change.grow;
-            } else {
-              next.terminal = change.frame;
-              next.terminal_grow = change.grow;
-            }
-          }
-        });
-      });
-  auto toggle = Button(l10n::terminal).OnClick([actions, terminal] {
-    if (actions.Available()) terminal->Toggle();
-  }).With(Enabled(actions.Available()),
-          Semantics{.identifier = "toggle-terminal", .selected = visible, .expanded = visible},
-          Background(visible ? colors.primary_container : Color::Transparent()));
   return Column{
-      std::move(body).With(Grow()),
+      Row{Text(l10n::terminal, TextRole::Label).With(Grow()),
+          Button(l10n::settings).OnClick([actions] { actions.ShowSettings("terminal-options"); })
+              .With(Semantics{.identifier = "terminal-open-settings"}),
+          IconButton(app::images::close, l10n::close).OnClick([actions, terminal, workspace] {
+            workspace->bottom_panel = std::string{};
+            terminal->visible = false;
+            terminal->focused = false;
+            actions.folio->Persist(*workspace);
+          }).With(Semantics{.identifier = "hide-terminal"})}
+          .With(Padding(EdgeInsets::Symmetric(8.0F, 2.0F)), CrossAlign(CrossAxisAlignment::Center)),
       Divider(),
-      Row{std::move(toggle)}.With(Padding(EdgeInsets::Symmetric(6.0F, 2.0F)),
-                                 Background(colors.surface_container)),
-  }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+      ProvideEnvironment(actions.folio->settings->Get().terminal,
+          ProvideEnvironment(freeide::plugins::ToolFocusContext{[terminal, workspace](bool focused) {
+            terminal->focused = focused && terminal->visible.Get() &&
+                workspace->bottom_panel.Get() == builtin_terminal_panel_id;
+          }, terminal.get()}, ProjectPanelBody(ActiveProject(*workspace),
+              Scope([terminal] { return terminal->content; })))),
+  }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface_container_low))
+      .Key("terminal-panel");
 }
-#else
-View WorkbenchTools(WorkbenchActions, View panes) { return panes; }
 #endif
 
 #ifdef FREEIDE_HAS_PLUGINKIT
@@ -3609,19 +3575,13 @@ const ImageResource& SidePanelIcon(std::string_view icon) {
 [[huxerui::composable]]
 View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, SidePanelSide side,
                    std::string active, bool files_visible) {
-  if (panels.empty()) return {};
   const auto& theme = UseTheme();
   const bool left = side == SidePanelSide::Left;
-  const auto button = [&theme](const ImageResource& icon, StringVariant label, const std::string& id,
-                               bool selected, std::function<void()> activate) -> View {
-    return IconButton(icon, label).OnClick(std::move(activate))
-        .With(Frame{.width = 36.0F, .height = 36.0F}, CornerRadius(theme.shapes.small), Tooltip(label),
-              Background(selected ? theme.colors.primary_container : Color::Transparent()),
-              Semantics{.identifier = id, .selected = selected, .expanded = selected});
-  };
+  const bool bottom = side == SidePanelSide::Bottom;
+  if (panels.empty() && !left) return {};
   Views buttons;
   if (left) {
-    buttons.Add(button(app::images::folder, l10n::files, "side-panel-files",
+    buttons.Add(WorkbenchRailButton(app::images::folder, l10n::files, "side-panel-files",
         files_visible, [actions] {
           actions.workspace->left_panel = std::string{};
           actions.workspace->prefer_right_panel = false;
@@ -3631,10 +3591,12 @@ View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, 
   }
   for (const auto& panel : panels) {
     const bool selected = panel.id == active;
-    buttons.Add(button(SidePanelIcon(panel.icon), panel.title, "side-panel-" + panel.id, selected,
+    buttons.Add(WorkbenchRailButton(SidePanelIcon(panel.icon), panel.title, "side-panel-" + panel.id, selected,
         [actions, side, id = panel.id, selected] {
           const auto workspace = actions.workspace;
-          if (side == SidePanelSide::Left) {
+          if (side == SidePanelSide::Bottom) {
+            workspace->bottom_panel = selected ? std::string{} : id;
+          } else if (side == SidePanelSide::Left) {
             workspace->left_panel = selected ? std::string{} : id;
             actions.sidebar_open = !selected;
             workspace->prefer_right_panel = false;
@@ -3646,8 +3608,9 @@ View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, 
         }).Key(panel.id));
   }
   return ScrollView(Column{std::move(buttons)}.With(Padding(2.0F), Spacing(4.0F)))
-      .With(Frame{.width = 40.0F}, Background(theme.colors.surface_container), ScrollBar(),
-            Semantics{.identifier = left ? "side-panel-rail-left" : "side-panel-rail-right"});
+      .With(Frame{.width = 40.0F, .max_height = bottom ? std::optional(156.0F) : std::nullopt},
+            Background(theme.colors.surface_container), ScrollBar(),
+            Semantics{.identifier = bottom ? "side-panel-rail-bottom" : left ? "side-panel-rail-left" : "side-panel-rail-right"});
 }
 #endif
 
@@ -3655,20 +3618,26 @@ View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, 
 View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewport) {
   const auto workspace = actions.workspace;
   const auto sizes = workspace->pane_sizes.Get();
-  bool left_visible = actions.sidebar_open.Get();
+  bool left_visible = !actions.modal_sidebar && actions.sidebar_open.Get();
+  View bottom_content;
+  View bottom_rail;
   View left_content;
   View right_content;
   View left_rail;
   View right_rail;
 #ifdef FREEIDE_HAS_PLUGINKIT
-  if (auto plugins = actions.folio->file_plugins; plugins && viewport != ViewportClass::Compact && plugins->ready.Get() &&
+  if (auto plugins = actions.folio->file_plugins; plugins && plugins->ready.Get() &&
       plugins->package_work.Get() != FilePlugins::PackageWork::Changing &&
       plugins->package_work.Get() != FilePlugins::PackageWork::Installing) {
     const bool expanded = viewport == ViewportClass::Expanded;
     std::vector<SidePanelInfo> left;
     std::vector<SidePanelInfo> right;
+    std::vector<SidePanelInfo> bottom;
     for (const auto& panel : plugins->SidePanels()) {
-      (panel.side == SidePanelSide::Left ? left : right).push_back(panel);
+      if (panel.side == SidePanelSide::Bottom) bottom.push_back(panel);
+      else if (viewport != ViewportClass::Compact) {
+        (panel.side == SidePanelSide::Left ? left : right).push_back(panel);
+      }
     }
     const auto make_panel = [actions, plugins](const std::vector<SidePanelInfo>& panels,
                             State<std::string> selected, bool visible, View& content) -> std::string {
@@ -3687,7 +3656,11 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
     auto active_left = make_panel(left, workspace->left_panel, left_visible, left_content);
     auto active_right = make_panel(right, workspace->right_panel, expanded || !left_visible, right_content);
     const bool files_visible = left_visible && active_left.empty();
-    if (!left.empty()) {
+    if (!bottom.empty()) {
+      auto active_bottom = make_panel(bottom, workspace->bottom_panel, true, bottom_content);
+      bottom_rail = SidePanelRail(actions, std::move(bottom), SidePanelSide::Bottom, std::move(active_bottom), false);
+    }
+    if (viewport != ViewportClass::Compact) {
       left_rail = SidePanelRail(actions, std::move(left), SidePanelSide::Left, std::move(active_left), files_visible);
     }
     if (!right.empty()) {
@@ -3695,13 +3668,71 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
     }
   }
 #endif
+#ifdef FREEIDE_HAS_BUILTIN_TERMINAL
+  const auto terminal = actions.terminal;
+  const bool terminal_selected = workspace->bottom_panel.Get() == builtin_terminal_panel_id;
+  const bool terminal_visible = terminal->visible.Get();
+  Lifecycle([actions, workspace, terminal] {
+    // Restored selections initialize the tool outside composition, like a rail click.
+    actions.tasks.Post([workspace, terminal] {
+      if (workspace->bottom_panel.Get() == builtin_terminal_panel_id) terminal->Show();
+      else {
+        terminal->visible = false;
+        terminal->focused = false;
+      }
+    });
+  }, terminal_selected);
+  if (terminal_selected && terminal_visible && terminal->tool) bottom_content = BuiltinTerminalPanel(actions);
+  auto terminal_button = WorkbenchRailButton(app::images::code_block, l10n::terminal, "toggle-terminal",
+      terminal_selected, [actions, workspace, terminal] {
+        if (!actions.Available() || terminal->close_requested || terminal->closing) return;
+        const bool selected = workspace->bottom_panel.Get() == builtin_terminal_panel_id;
+        workspace->bottom_panel = selected ? std::string{} : std::string(builtin_terminal_panel_id);
+        if (selected) {
+          terminal->visible = false;
+          terminal->focused = false;
+        } else {
+          terminal->Show();
+        }
+        actions.folio->Persist(*workspace);
+      }).With(Enabled(actions.Available()));
+  bottom_rail = Column{std::move(bottom_rail), std::move(terminal_button)}
+      .With(CrossAlign(CrossAxisAlignment::Center));
+#endif
+  const auto& theme = UseTheme();
+  if (!left_rail && viewport != ViewportClass::Compact) {
+    left_rail = WorkbenchRailButton(app::images::folder, l10n::files, "side-panel-files", left_visible,
+        [actions, workspace] {
+          workspace->left_panel = std::string{};
+          workspace->prefer_right_panel = false;
+          actions.sidebar_open = !actions.sidebar_open.Get();
+          actions.folio->Persist(*workspace);
+        });
+  }
+  auto settings = WorkbenchRailButton(app::images::settings, l10n::settings, "open-settings", false,
+      [actions] { actions.Execute(FolioCommand::Settings); })
+      .With(Enabled(actions.CanExecute(FolioCommand::Settings)));
+  auto rail = LeftWorkbenchRail(std::move(left_rail), std::move(bottom_rail), std::move(settings))
+      .With(Frame{.width = 40.0F}, Background(theme.colors.surface_container));
+  // Keep this split present even while a selected contribution is temporarily unavailable.
+  auto center = EditorWithBottomPanel(DocumentArea(actions), true, std::move(bottom_content), sizes.bottom_panel,
+      [actions, workspace](float height) {
+        workspace->pane_sizes.Update([height](PaneSizes& next) {
+          next.bottom_panel.height = std::clamp(height, min_bottom_panel_height, max_bottom_panel_height);
+        });
+        actions.folio->Persist(*workspace);
+      });
+  if (actions.modal_sidebar || (!desktop && viewport == ViewportClass::Compact)) {
+    return Row{std::move(rail), std::move(center).With(Grow())}
+        .With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+  }
   const bool right_visible = static_cast<bool>(right_content);
   if (left_visible && !left_content) left_content = Sidebar(actions, desktop);
   const bool split = left_visible || right_visible;
   auto panes = SplitLayout{
       left_visible ? Column{std::move(left_content).With(Grow())}
           .With(sizes.sidebar, sizes.sidebar_grow, CrossAlign(CrossAxisAlignment::Stretch)).Key("sidebar") : View{},
-      DocumentArea(actions).With(split ? sizes.documents : Frame{}, split ? sizes.documents_grow : Grow{})
+      std::move(center).With(split ? sizes.documents : Frame{}, split ? sizes.documents_grow : Grow{})
           .Key("documents"),
       right_visible ? Column{std::move(right_content).With(Grow())}
           .With(sizes.right_panel, sizes.right_panel_grow, CrossAlign(CrossAxisAlignment::Stretch)).Key("right-panel") : View{},
@@ -3723,7 +3754,7 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
     });
     actions.folio->Persist(*workspace);
   }).With(Grow());
-  return Row{std::move(left_rail), std::move(panes), std::move(right_rail)}
+  return Row{std::move(rail), std::move(panes), std::move(right_rail)}
       .With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
@@ -3975,8 +4006,10 @@ void InstallWorkbench(WindowContext& context) {
     workspace->sidebar_visible = record->sidebar_visible;
     workspace->left_panel = std::move(record->left_panel);
     workspace->right_panel = std::move(record->right_panel);
+    workspace->bottom_panel = std::move(record->bottom_panel);
     workspace->pane_sizes.Update([&](PaneSizes& sizes) {
       sizes.sidebar.width = std::clamp(record->sidebar_width, *sizes.sidebar.min_width, *sizes.sidebar.max_width);
+      sizes.bottom_panel.height = std::clamp(record->bottom_panel_height, min_bottom_panel_height, max_bottom_panel_height);
       sizes.right_panel.width = std::clamp(record->right_panel_width, *sizes.right_panel.min_width,
                                           *sizes.right_panel.max_width);
     });
@@ -4138,7 +4171,8 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
   const auto on_key = [actions, settings](const KeyEvent& event) {
 #ifdef FREEIDE_HAS_BUILTIN_TERMINAL
     // Terminal control chords belong to the terminal, not document commands.
-    if (actions.terminal->visible.Get() && actions.terminal->focused) return false;
+    if (actions.workspace->bottom_panel.Get() == builtin_terminal_panel_id &&
+        actions.terminal->visible.Get() && actions.terminal->focused) return false;
 #endif
     if (event.type != KeyEventType::Down) {
       return false;
@@ -4168,7 +4202,7 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
   if (desktop) {
     return Column {
       WorkbenchBar(actions, true),
-      WorkbenchTools(actions, WorkbenchPanes(actions, true, viewport)),
+      WorkbenchPanes(actions, true, viewport),
     }.With(CrossAlign(CrossAxisAlignment::Stretch), SafeAreaPadding(), Background(theme.colors.background),
         PaintDropFeedback{workspace->drop_feedback.Get(), theme.colors.primary, theme.colors.surface,
                           theme.colors.on_surface_variant, file_icon, folder_icon},
@@ -4189,12 +4223,12 @@ View Workbench(State<WorkbenchKeyHandler> dispatch) {
         });
   }
   if (!modal_sidebar && viewport != ViewportClass::Compact) {
-    return Column{WorkbenchBar(actions, false), WorkbenchTools(actions, WorkbenchPanes(actions, false, viewport))}
+    return Column{WorkbenchBar(actions, false), WorkbenchPanes(actions, false, viewport)}
         .With(SafeAreaPadding(), CrossAlign(CrossAxisAlignment::Stretch), Background(theme.colors.background));
   }
   const auto content = Column {
     WorkbenchBar(actions, false),
-    WorkbenchTools(actions, DocumentArea(actions).With(Grow())),
+    WorkbenchPanes(actions, false, viewport),
   }.With(CrossAlign(CrossAxisAlignment::Stretch)).Key("workspace-content");
   auto layout = modal_sidebar || sidebar_open.Get()
       ? DrawerLayout(content, StartDrawer(Sidebar(actions, false)).Open(sidebar_open)

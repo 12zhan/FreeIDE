@@ -77,13 +77,15 @@ void PreparePackage(const File& directory, bool invalid_metadata = false) {
       {"extensions", {{{"point", "freeide.editor-extensions"}},
           {{"point", "freeide.settings-pages"}, {"metadata", {
               {"id", "preferences"}, {"title", invalid_metadata ? "Invalid\nTitle" : "Native editor preferences"},
-              {"keywords", {"modal", "typing"}}}}}}},
+              {"keywords", {"modal", "typing"}}}}},
+          {{"point", "freeide.side-panels"}, {"metadata", {
+              {"id", "bottom"}, {"title", "Native bottom panel"}, {"side", "bottom"}}}}}},
   };
   Check(directory.Child("plugin.json").WriteString(manifest.dump(2)), "Write the matching native ABI manifest");
 }
 
 void MetadataContracts(const hpk::PackageInfo& inspected) {
-  Check(inspected.extensions.size() == 2, "Inspect both native extension declarations");
+  Check(inspected.extensions.size() == 3, "Inspect editor, settings, and bottom panel declarations");
   folio::ValidateFilePlugin(inspected);
   const auto reject = [&](nlohmann::json metadata, bool duplicate = false) {
     auto package = inspected;
@@ -97,6 +99,16 @@ void MetadataContracts(const hpk::PackageInfo& inspected) {
   reject({{"id", "preferences"}, {"title", "First\nSecond"}});
   reject({{"id", "preferences"}, {"title", "Preferences"}, {"keywords", {""}}});
   reject({{"id", "preferences"}, {"title", "Preferences"}}, true);
+  for (const auto* side : {"left", "right", "bottom", "top", "Bottom", ""}) {
+    auto package = inspected;
+    package.extensions[2].metadata_json = nlohmann::json{
+        {"id", "bottom"}, {"title", "Native bottom panel"}, {"side", side}}.dump();
+    bool accepted = true;
+    try { folio::ValidateFilePlugin(package); } catch (const std::exception&) { accepted = false; }
+    Check(accepted == (std::string_view(side) == "left" || std::string_view(side) == "right" ||
+                       std::string_view(side) == "bottom"),
+          "Side panel metadata accepts the three declared sides and rejects invalid side values");
+  }
 }
 
 std::string ShellQuote(std::string_view value) {
@@ -171,6 +183,7 @@ struct Fixture {
   ce::Document second_document{"bravo"};
   State<bool> editors{false};
   State<bool> settings{false};
+  State<bool> bottom{false};
   TaskScope tasks;
   bool initialized = false;
   bool installed = false;
@@ -187,6 +200,14 @@ View EditorPane(Fixture* state, bool second) {
       .find = UseState(folio::FindPanelState{}), .focus = UseViewHandle(),
       .active = true, .available = true, .read_only = false, .changed = [](std::string) {},
   });
+}
+
+[[huxerui::composable]]
+View NativeBottom(Fixture* state) {
+  const auto mounted = UseState(std::shared_ptr<folio::SidePanelHandle>{});
+  Lifecycle([state, mounted] { mounted = state->plugins->CreateSidePanel("freeide.test.native-editor:bottom"); });
+  const auto handle = mounted.Get();
+  return handle ? View(Scope([handle] { return (*handle)->Content(); })) : View{};
 }
 
 [[huxerui::composable]]
@@ -208,6 +229,8 @@ View NativeFixture() {
           EditorPane(state, true).With(Grow()).Key("second-pane"),
       }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch))) : View{},
       state->settings.Get() ? folio::PluginSettingsContent(state->plugins, settings_id) : View{},
+      state->bottom.Get() && state->plugins->package_work.Get() == folio::FilePlugins::PackageWork::Idle
+          ? NativeBottom(state).With(Frame{.height = 96.0F}) : View{},
   }.With(CrossAlign(CrossAxisAlignment::Stretch));
 }
 
@@ -330,6 +353,11 @@ void NativeHost(const File& profile, const File& package, const File& tool, cons
   Check(state.failure.empty(), "Install the approved native package: " + state.failure);
   Check(state.plugins->ready.Get() && state.plugins->revision.Get() > catalog_revision,
         "Installing refreshes the catalog while it remains ready");
+  const auto& panels = state.plugins->SidePanels();
+  Check(panels.size() == 1 && panels.front().id == "freeide.test.native-editor:bottom" &&
+        panels.front().side == freeide::plugins::SidePanelSide::Bottom,
+        "Bottom metadata registers a bottom panel in the native catalog");
+  Check(Count(Events(profile), "bottom-create\n") == 0, "Bottom factories remain lazy until mounted");
   const auto& pages = state.plugins->SettingsPages();
   Check(pages.size() == 1 && pages[0].id == settings_id && pages[0].title == "Native editor preferences" &&
         pages[0].keywords == std::vector<std::string>{"modal", "typing"}, "Register settings page metadata");
@@ -414,6 +442,10 @@ void NativeHost(const File& profile, const File& package, const File& tool, cons
   Check(Count(Events(profile), "key\n") == keys_before_settings && !InputEnabled(state.first) &&
         !InputEnabled(state.second), "Settings input never reaches editor extension key handlers");
 
+  state.bottom = true;
+  Wait(ui, [&] { return ui.Find(UiSelector::Key("fixture-bottom-body")).Exists(); },
+       "Mount a real native bottom SidePanel view");
+  Check(Count(Events(profile), "bottom-create\n") == 1, "Opening the bottom panel creates one native instance");
   const auto attached = Count(Events(profile), "attach\n");
   ui.Find(UiSelector::Text("Disable fixture")).Tap();
   Wait(ui, [&] { return state.disabled; }, "Disable after live views and handles release");
@@ -422,6 +454,10 @@ void NativeHost(const File& profile, const File& package, const File& tool, cons
   Check(!ui.Find(UiSelector::Key("fixture-settings-field")).Exists(), "Changing package work unmounts native settings");
   Check(Count(stopped, "detach-inert\n") == attached && stopped.find("detach-live-session") == std::string::npos,
         "Every native editor detaches after its host session becomes inert");
+  Check(!ui.Find(UiSelector::Key("fixture-bottom-body")).Exists() &&
+        Count(stopped, "bottom-destroy\n") == 1 &&
+        stopped.find("bottom-destroy\n") < stopped.find("deactivate\n"),
+        "Native bottom content and handle release before package deactivation");
   Check(stopped.find("settings-destroy\n") < stopped.find("deactivate\n") &&
         stopped.rfind("editor-destroy\n") < stopped.find("deactivate\n"),
         "All native views and editor handles are destroyed before deactivation");

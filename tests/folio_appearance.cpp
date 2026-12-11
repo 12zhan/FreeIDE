@@ -1,4 +1,5 @@
 #include <huxerui/huxerui.h>
+#include <huxerui/codeeditor.h>
 #include <huxerui/testing/ui_test.h>
 
 #include <algorithm>
@@ -728,6 +729,99 @@ void ProjectPanelLayout(const std::shared_ptr<PlatformResources>& resources) {
         "Project changes update the mounted plugin inside a split pane");
 }
 
+struct BottomPanelFixture {
+  huxerui::codeeditor::EditorController controller;
+};
+
+void BottomPanelLayout(const std::shared_ptr<PlatformResources>& resources) {
+  std::shared_ptr<BottomPanelFixture> fixture;
+  const Application app([]() -> View {
+    return Scope([]() -> View {
+      const auto fixture = UseService<BottomPanelFixture>();
+      const auto registered = UseState(false);
+      const auto open = UseState(false);
+      const auto height = UseState(180.0F);
+      const auto second = UseState(false);
+      const auto editor = Scope([fixture]() -> View {
+        const auto controller = huxerui::codeeditor::UseCodeEditor();
+        fixture->controller = controller;
+        const auto document = UseState(huxerui::codeeditor::Document{"Draft"});
+        return huxerui::codeeditor::CodeEditor(controller, {.document = document.Get()}).Key("test-editor");
+      });
+      return Column{
+          Row{
+              Button("Register panel").OnClick([registered] { registered = true; }),
+              Button("Switch bottom source").OnClick([second] { second = !second.Get(); }),
+          },
+          Row{
+              LeftWorkbenchRail({}, registered.Get() ? View(Button("Toggle bottom panel")
+                  .OnClick([open] { open = !open.Get(); })) : View{}, Button("Settings")),
+              EditorWithBottomPanel(editor,
+                  true, registered.Get() && open.Get()
+                      ? View(Column{Text(second.Get() ? "Second bottom source" : "First bottom source"),
+                          Text("Oversized panel content").With(Frame{.height = 1000.0F}).Key("bottom-overflow")}) : View{},
+                  Frame{.height = height.Get(), .min_height = 96.0F, .max_height = 480.0F},
+                  [height](float value) { height = value; }).With(Grow()),
+          }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)),
+      }.With(CrossAlign(CrossAxisAlignment::Stretch));
+    });
+  }, {.application_hooks = {[&](ApplicationContext& context) {
+    fixture = std::make_shared<BottomPanelFixture>();
+    context.Provide(fixture);
+  }}});
+  for (const auto size : {Size{920, 640}, Size{360, 640}}) {
+    UiTest ui(app, {.viewport = size, .resource_provider = resources});
+    const auto& controller = fixture->controller;
+    const auto editor = ui.Find(UiSelector::Key("test-editor"));
+    const auto toggle = ui.Find(UiSelector::Text("Toggle bottom panel"));
+    const auto panel = ui.Find(UiSelector::Key("bottom-panel"));
+    const auto settings = ui.Find(UiSelector::Text("Settings"));
+    Check(settings.Exists() && !toggle.Exists() && !panel.Exists(),
+          "Settings stay available when there is no bottom panel plugin");
+    ui.Find(UiSelector::Text("Register panel")).Tap();
+    Check(toggle.Exists() && !panel.Exists(), "Registering adds a toggle and leaves the panel closed");
+    ui.PumpUntil([&] { return controller.GetDocument().has_value(); });
+    Check(controller.GotoPosition({0, 5}) && controller.InsertText(" stays in the editor"),
+          "Prepare an undoable edit in the mounted source editor");
+    ui.Pump();
+    const auto cursor = controller.GetCursorPosition();
+    const auto rail = ui.Find(UiSelector::Key("workbench-rail-left")).One().bounds;
+    const auto toggle_bounds = toggle.One().bounds;
+    const auto settings_bounds = settings.One().bounds;
+    Check(toggle_bounds.x < editor.One().bounds.x && settings_bounds.x < editor.One().bounds.x &&
+              toggle_bounds.y < settings_bounds.y && rail.y + rail.height - settings_bounds.y < 50.0F,
+          "The panel toggle and Settings are grouped at the bottom of the left rail");
+    toggle.Tap();
+    // SplitLayout copies pane keys to its clipping slots as well as the content.
+    const auto editor_pane = ui.Find(UiSelector::Key("editor-pane")).All().front().bounds;
+    const auto panel_bounds = [&] { return panel.All().front().bounds; };
+    const auto original = panel_bounds();
+    const auto overflow = ui.Find(UiSelector::Key("bottom-overflow")).One().visible_bounds;
+    Check(overflow.y >= original.y && overflow.y + overflow.height <= original.y + original.height + 0.5F,
+          "Oversized native-style content is clipped inside the bottom panel");
+    ui.Find(UiSelector::Text("Switch bottom source")).Tap();
+    Check(ui.Find(UiSelector::Text("Second bottom source")).Exists() &&
+              controller.GetCursorPosition() == cursor && controller.CanUndo(),
+          "Switching bottom sources preserves the source editor cursor and history");
+    Check(original.y > editor_pane.y + editor_pane.height && original.width == editor_pane.width,
+          "The panel is under the editor and matches its width");
+    const Point separator{original.x + original.width / 2.0F,
+                          (original.y + editor_pane.y + editor_pane.height) / 2.0F};
+    ui.Drag(separator, {separator.x, separator.y - 50.0F});
+    const auto resized = panel_bounds().height;
+    Check(resized > original.height + 30.0F, "Dragging the divider resizes the bottom panel");
+    toggle.Tap();
+    Check(!panel.Exists() && controller.GetDocument()->GetText() == "Draft stays in the editor" &&
+              controller.GetCursorPosition() == cursor && controller.CanUndo(),
+          "Closing the panel preserves the source document, cursor, and undo history");
+    toggle.Tap();
+    Check(std::abs(panel_bounds().height - resized) < 1.0F, "Reopening retains the resized height");
+    Check(controller.Undo() && controller.GetDocument()->GetText() == "Draft" && controller.Redo() &&
+              controller.GetDocument()->GetText() == "Draft stays in the editor",
+          "Undo and redo still work after switching, resizing, closing, and reopening the bottom panel");
+  }
+}
+
 struct PluginInstallFixture {
   State<PluginInstallStatus> status{PluginInstallStatus{.filename = "side-panel-android-arm64.hpk",
       .log = {"Installing native bundle"}}};
@@ -797,6 +891,7 @@ int main(int argc, char** argv) {
     PluginInstallLayout(resources);
     PluginBrowserLayout(resources);
     ProjectPanelLayout(resources);
+    BottomPanelLayout(resources);
     ShortcutChanges();
     const auto legacy = directory.Child("legacy");
     Check(legacy.CreateDirectories() &&

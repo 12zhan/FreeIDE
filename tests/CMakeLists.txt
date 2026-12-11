@@ -15,6 +15,7 @@ if (TARGET HuxerUI::testing)
         ../src/shortcuts.cpp
         ../src/syntax_highlight.cpp)
     huxerui_enable_codegen(folio_appearance_tests)
+    huxerui_use_library(folio_appearance_tests TARGET HuxerUI::CodeEditor PATH "${freeide_codeeditor_source_dir}")
     huxerui_add_resources(folio_appearance_tests ROOT ../resources NAMESPACE app)
     _huxerui_append_resource_package_input(folio_appearance_tests "${HUXERUI_BUILTIN_RESOURCE_PACKAGE}")
     target_link_libraries(folio_appearance_tests PRIVATE SweetLine::sweetline_static HuxerUI::testing nlohmann_json::nlohmann_json)

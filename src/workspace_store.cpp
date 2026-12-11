@@ -18,7 +18,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WorkspaceFolderRecord, id, name,
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WorkspaceTabRecord, id, name, location, folder, relative)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WorkspaceWindowRecord, id, folders, tabs, selected, sidebar_width,
                                                sidebar_visible, files_open, recents_open,
-                                               left_panel, right_panel, right_panel_width)
+                                               left_panel, right_panel, right_panel_width,
+                                               bottom_panel, bottom_panel_height)
 NLOHMANN_JSON_SERIALIZE_ENUM(RecentKind, {{RecentKind::File, "file"}, {RecentKind::Folder, "folder"}})
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WorkspaceRecentRecord, id, name, location, kind)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WorkspaceRecord, active_window, windows, recent)
@@ -29,6 +30,12 @@ using Json = nlohmann::json;
 constexpr auto workspace_file = "workspace.json";
 constexpr auto staged_file = "workspace.json.tmp";
 constexpr auto legacy_file = "workspace.json.legacy";
+
+void NormalizeBottomPanelHeight(WorkspaceWindowRecord& window) {
+  window.bottom_panel_height = std::isfinite(window.bottom_panel_height)
+      ? std::clamp(window.bottom_panel_height, min_bottom_panel_height, max_bottom_panel_height)
+      : default_bottom_panel_height;
+}
 
 bool ValidComponent(const std::string& name) {
   return !name.empty() && name != "." && name != ".." && name.find('/') == name.npos && name.find('\0') == name.npos
@@ -114,6 +121,7 @@ WorkspaceRecord Load(const std::optional<File>& directory, bool& preserve_legacy
     std::set<std::uint64_t> tabs;
     constexpr auto max_id = std::numeric_limits<std::uint64_t>::max();
     for (auto& window : record.windows) {
+      NormalizeBottomPanelHeight(window);
       if (window.id.empty() || !windows.insert(window.id).second || !std::isfinite(window.sidebar_width) ||
           !std::isfinite(window.right_panel_width)) {
         return {};
@@ -226,6 +234,7 @@ WorkspaceStore::WorkspaceStore(std::optional<File> directory)
     : directory_(std::move(directory)), record_(Load(directory_, preserve_legacy_)) {}
 
 void WorkspaceStore::Set(WorkspaceRecord record) {
+  for (auto& window : record.windows) NormalizeBottomPanelHeight(window);
   if (record == record_.Get() && !write_failed_.Get()) return;
   record_ = std::move(record);
   if (!directory_) return;

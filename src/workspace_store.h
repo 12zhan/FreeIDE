@@ -35,6 +35,10 @@ struct WorkspaceTabRecord {
   bool operator==(const WorkspaceTabRecord&) const = default;
 };
 
+inline constexpr float default_bottom_panel_height = 240.0F;
+inline constexpr float min_bottom_panel_height = 96.0F;
+inline constexpr float max_bottom_panel_height = 480.0F;
+
 struct WorkspaceWindowRecord {
   std::string id;
   /// Directory references kept for restoring open tabs that were opened from them.
@@ -48,6 +52,8 @@ struct WorkspaceWindowRecord {
   std::string left_panel;
   std::string right_panel;
   float right_panel_width = 260.0F;
+  std::string bottom_panel;
+  float bottom_panel_height = default_bottom_panel_height;
   bool operator==(const WorkspaceWindowRecord&) const = default;
 };
 
